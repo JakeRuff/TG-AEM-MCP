@@ -1,0 +1,279 @@
+// Regression tests for the defects found in the v0.2 review. They run the server against the real
+// WKND templates and policies and the real Core Component dialogs (test/fixtures), served by a mock
+// that follows Sling's limits on deep JSON reads.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { startMockAem } from "./mock-aem.mjs";
+import { wkndSite, PAGE, MAIN, BIG_PAGE, LANDING, ASSET } from "./wknd-site.mjs";
+import { AemClient } from "../dist/aem.js";
+
+let aem, client;
+const TASK = "regression";
+const DIST = process.env.AEM_MCP_SERVER ?? new URL("../dist/index.js", import.meta.url).pathname;
+const kids = (n) => Object.keys(n ?? {}).filter((k) => n[k] && typeof n[k] === "object" && !Array.isArray(n[k]));
+
+async function connect() {
+  const c = new Client({ name: "test", version: "1" });
+  await c.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [DIST],
+      env: { ...process.env, AEM_URL: aem.url, AEM_USER: "agent", AEM_PASSWORD: "pw", AEM_ALLOWED_ROOTS: "/content/wknd,/content/dam/wknd-shared", AEM_TASK_DIR: mkdtempSync(join(tmpdir(), "aem-mcp-")) },
+      stderr: "ignore",
+    })
+  );
+  return c;
+}
+async function callOn(c, name, args = {}) {
+  const r = await c.callTool({ name, arguments: args });
+  const text = r.content[0].text;
+  if (r.isError) return { error: text };
+  return JSON.parse(text);
+}
+const call = (name, args) => callOn(client, name, args);
+const dry = (parent, components, extra = {}) => call("aem_build", { page: PAGE, parent, components, ...extra });
+const write = (parent, components, extra = {}) => call("aem_build", { page: PAGE, parent, components, dryRun: false, task: TASK, ...extra });
+
+before(async () => {
+  aem = await startMockAem({ repo: wkndSite() });
+  client = await connect();
+});
+after(async () => {
+  await client?.close();
+  aem?.close();
+});
+
+test("parallel calls for the same component both get an answer", async () => {
+  const cold = await connect(); // empty caches
+  const [a, b, c] = await Promise.all([
+    callOn(cold, "aem_get_component", { resourceType: "wknd/components/title", includeExample: false }),
+    callOn(cold, "aem_get_component", { resourceType: "wknd/components/title", includeExample: false }),
+    callOn(cold, "aem_inventory", { page: PAGE }),
+  ]);
+  await cold.close();
+  assert.equal(a.error, undefined);
+  assert.equal(b.error, undefined);
+  assert.equal(c.components["wknd/components/title"].error, undefined);
+});
+
+test("a page too large for one Sling read is still read completely", async () => {
+  // the mock answers 300 for this page, like AEM's default json.maximumresults=200
+  const res = await fetch(`${aem.url}${BIG_PAGE}/jcr:content.infinity.json`, { headers: { Authorization: "Basic " + Buffer.from("agent:pw").toString("base64") } });
+  assert.equal(res.status, 300);
+  const map = await call("aem_map_page", { path: BIG_PAGE });
+  const teasers = map.components.filter((c) => c.resourceType === "wknd/components/teaser");
+  assert.equal(teasers.length, 150);
+  assert.ok(teasers.every((t) => t.props.actions.item1.text === "Two"));
+  const inv = await call("aem_inventory", { page: BIG_PAGE, includeFields: false, includeStyles: false });
+  assert.equal(inv.containers.find((c) => c.rel === "root/container/container").children.length, 150);
+});
+
+test("Title: heading levels are checked against the real dialog's options", async () => {
+  const bad = await dry("root/container/container", [{ type: "title", title: "Hello", level: "h9" }]);
+  assert.match(bad.errors.join("\n"), /"h9" is not an option of type \(h1, h2, h3, h4, h5, h6; the policy may allow fewer\)/);
+  const good = await dry("root/container/container", [{ type: "title", title: "Hello", level: "h2" }]);
+  assert.equal(good.valid, true, good.errors.join("\n"));
+});
+
+test("Text: stores what the rich text editor stores", async () => {
+  const r = await dry("root/container/container", [{ type: "text", text: "<p>Body <b>copy</b></p>" }]);
+  assert.equal(r.valid, true, r.errors.join("\n"));
+  assert.equal(r.tree[0].tree.textIsRich, "true"); // every authored Text, Teaser and Download in WKND has this
+});
+
+test("Image: decorative images need no alt; other images do", async () => {
+  const decorative = await dry("root/container/container", [{ type: "image", image: ASSET, isDecorative: true }]);
+  assert.equal(decorative.valid, true, decorative.errors.join("\n"));
+  assert.equal(decorative.tree[0].tree.imageFromPageImage, "false"); // as the dialog's checkbox stores it
+  const missing = await dry("root/container/container", [{ type: "image", image: ASSET }]);
+  assert.match(missing.errors.join("\n"), /needs "alt" text/);
+  const withAlt = await dry("root/container/container", [{ type: "image", image: ASSET, alt: "A beach" }]);
+  assert.equal(withAlt.valid, true, withAlt.errors.join("\n"));
+  assert.equal(withAlt.tree[0].tree.altValueFromDAM, "false");
+});
+
+test("Embed: a field the dialog only requires in another mode does not block the plan", async () => {
+  const r = await dry("root/container/container", [{ type: "embed", fields: { type: "url", url: "https://www.youtube.com/watch?v=abc" } }]);
+  assert.equal(r.valid, true, r.errors.join("\n"));
+  assert.match(r.warnings.join("\n"), /html is required when the dialog shows it/);
+});
+
+test("Teaser: calls to action are authored as multifield rows", async () => {
+  const r = await dry("root/container/container", [{ type: "teaser", title: "T", actions: [{ link: "/content/wknd/us/en/magazine/western-australia", text: "Read" }] }]);
+  assert.equal(r.valid, true, r.errors.join("\n"));
+  assert.deepEqual(r.tree[0].tree.actions.item0, { "jcr:primaryType": "nt:unstructured", link: "/content/wknd/us/en/magazine/western-australia", text: "Read" });
+  const incomplete = await dry("root/container/container", [{ type: "teaser", title: "T", actions: [{ text: "Read" }] }]);
+  assert.match(incomplete.errors.join("\n"), /actions\[0\]\.link is required/);
+});
+
+test("Teaser: image fields come from the Image dialog the Teaser includes", async () => {
+  const inv = await call("aem_get_component", { resourceType: "wknd/components/teaser", includeExample: false });
+  const props = inv.fields.map((f) => f.property);
+  for (const p of ["fileReference", "alt", "isDecorative", "jcr:title", "actions"]) assert.ok(props.includes(p), `${p} missing from ${props.join(", ")}`);
+  const r = await dry("root/container/container", [{ type: "teaser", title: "T", image: ASSET, alt: "A beach", description: "<p>Fresh <b>tracks</b></p>" }]);
+  assert.equal(r.valid, true, r.errors.join("\n"));
+  const t = r.tree[0].tree;
+  assert.deepEqual([t.fileReference, t.alt, t["jcr:description"], t.textIsRich], [ASSET, "A beach", "<p>Fresh <b>tracks</b></p>", "true"]);
+});
+
+test("page pickers are checked like links", async () => {
+  const r = await dry("root/container/container", [{ type: "list", listFrom: "static", pages: ["/content/wknd/us/en/nope"] }]);
+  assert.match(r.errors.join("\n"), /Internal link target not found: \/content\/wknd\/us\/en\/nope/);
+});
+
+test("required fields: unconditional ones block, null leaves one empty on purpose", async () => {
+  const r = await dry("root/container/container", [{ type: "promo" }]);
+  assert.match(r.errors.join("\n"), /required field heading is missing/);
+  const ack = await dry("root/container/container", [{ type: "promo", heading: null }]);
+  assert.equal(ack.valid, true, ack.errors.join("\n"));
+  assert.match(ack.warnings.join("\n"), /heading left empty on purpose/);
+});
+
+test("styles come from the policy of the container the component goes into", async () => {
+  // The article template maps Text to "Kitchen Sink" in the main container, and to a policy that
+  // no longer exists one level up.
+  const main = await dry("root/container/container", [{ type: "text", text: "<p>q</p>", styles: ["Quote Block"] }]);
+  assert.equal(main.valid, true, main.errors.join("\n"));
+  assert.deepEqual(main.tree[0].tree["cq:styleIds"], ["1570746601923"]);
+  const outer = await dry("root/container", [{ type: "text", text: "<p>q</p>", styles: ["Quote Block"] }]);
+  assert.match(outer.errors.join("\n"), /maps no policy for wknd\/components\/text here/);
+  // two groups each have a "Default": the label alone is not enough
+  const ambiguous = await dry("root/container/container", [{ type: "text", text: "<p>q</p>", styles: ["Default"] }]);
+  assert.match(ambiguous.errors.join("\n"), /ambiguous: "Styles \/ Default", "Paragraph Size \/ Default"/);
+  // a component nested in an authored container uses the nearest template container's mapping
+  const nested = await call("aem_build", { page: LANDING, parent: "root/container", components: [{ type: "container", children: [{ type: "text", text: "<p>q</p>", styles: ["Paragraph Size / Large"] }] }] });
+  assert.equal(nested.valid, true, nested.errors.join("\n"));
+  assert.deepEqual(nested.tree[0].tree.text["cq:styleIds"], ["1571085385905"]);
+  // the article template maps no policy for nested containers: buildable by full type, with a warning
+  const unmapped = await dry("root/container/container", [{ type: "container", children: [{ type: "wknd/components/title", title: "x" }] }]);
+  assert.equal(unmapped.valid, true, unmapped.errors.join("\n"));
+  assert.match(unmapped.warnings.join("\n"), /authors cannot add components to it in the editor/);
+
+  const inv = await call("aem_inventory", { page: PAGE });
+  const mainC = inv.containers.find((c) => c.rel === "root/container/container");
+  const textPolicy = inv.stylePolicies[mainC.stylePolicy["wknd/components/text"]];
+  assert.match(textPolicy.path, /text\/policy_1570746487640$/);
+  assert.deepEqual(textPolicy.styles.map((g) => g.group), ["Styles", "Paragraph Size"]);
+  assert.equal(inv.containers.find((c) => c.rel === "root/container").stylePolicy?.["wknd/components/text"], undefined);
+  // the title policy's own settings are visible, e.g. which heading levels it allows
+  assert.deepEqual(inv.stylePolicies[mainC.stylePolicy["wknd/components/title"]].settings.allowedTypes, ["h1", "h2", "h3", "h4", "h5", "h6"]);
+  const titleFields = inv.components["wknd/components/title"].fields;
+  assert.ok(titleFields.includes("type:select[h1|h2|h3|h4|h5|h6]~"), titleFields.join(" "));
+});
+
+test("accordion, tabs and carousel items follow the panel's own policy", async () => {
+  const build = (components) => call("aem_build", { page: LANDING, parent: "root/container", components });
+  // WKND's carousel policy allows teasers and images as slides, not Containers
+  const carousel = await build([{ type: "carousel", children: [{ type: "teaser", title: "Slide", panelTitle: "One" }, { type: "image", image: ASSET, alt: "x", panelTitle: "Two" }] }]);
+  assert.equal(carousel.valid, true, carousel.errors.join("\n"));
+  assert.equal(carousel.tree[0].tree.teaser["cq:panelTitle"], "One");
+  const wrong = await build([{ type: "carousel", children: [{ type: "title", title: "No", panelTitle: "One" }] }]);
+  assert.match(wrong.errors.join("\n"), /no allowed component matches "title" \(allowed: wknd\/components\/experiencefragment, wknd\/components\/image, wknd\/components\/teaser\)/);
+  const untitled = await build([{ type: "accordion", children: [{ type: "text", text: "<p>a</p>" }] }]);
+  assert.match(untitled.errors.join("\n"), /panel items need panelTitle/);
+  // no policy mapped for accordions in the article template: only Containers, by full resource type
+  const unmapped = await dry("root/container/container", [{ type: "accordion", children: [{ type: "text", text: "<p>a</p>", panelTitle: "A" }] }]);
+  assert.match(unmapped.errors.join("\n"), /maps no allowed components for this accordion, tabs or carousel/);
+});
+
+test("a dialog field on a child node is stored on that child node", async () => {
+  const r = await write("root/container/container", [{ type: "promo", name: "promo", heading: "Hi", fields: { "image/fileReference": ASSET } }]);
+  assert.equal(r.written, true, r.error);
+  assert.deepEqual(r.readback, { ok: true, mismatches: [] });
+  const image = aem.get(`${MAIN}/promo/image`);
+  assert.equal(image.fileReference, ASSET);
+  assert.equal(image["sling:resourceType"], "wknd/components/image"); // the dialog's hidden input
+  const upd = await call("aem_update", { page: PAGE, dryRun: false, task: TASK, changes: [{ path: `${MAIN}/promo`, set: { "image/fileReference": { expected: ASSET, value: null } } }] });
+  assert.equal(upd.results[0].action, "updated", JSON.stringify(upd));
+  assert.equal(aem.get(`${MAIN}/promo/image`).fileReference, undefined);
+});
+
+test("a build is one request: everything is stored or nothing is", async () => {
+  const before = kids(aem.get(MAIN)).length;
+  const failed = await write("root/container/container", [
+    { type: "title", name: "atomic_a", title: "A" },
+    { type: "title", name: "atomic_b", title: "B" },
+    { type: "title", name: "atomic_c", title: "__FAIL__" }, // the mock rejects the request that carries this
+  ]);
+  assert.equal(failed.written, false);
+  assert.deepEqual(failed.created, []);
+  assert.equal(kids(aem.get(MAIN)).length, before);
+
+  const mark = aem.log.length;
+  const target = `${LANDING}/jcr:content/root/container`;
+  const ok = await call("aem_build", { page: LANDING, parent: "root/container", dryRun: false, task: TASK, components: [
+    { type: "title", name: "atomic_a", title: "A" },
+    { type: "container", name: "atomic_box", children: [{ type: "title", title: "B" }, { type: "text", text: "<p>C</p>" }] },
+  ] });
+  assert.equal(ok.readback?.ok, true, JSON.stringify(ok));
+  const posts = aem.log.slice(mark).filter((l) => l.method === "POST");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].path, target);
+  assert.deepEqual(kids(aem.get(`${target}/atomic_box`)), ["title", "text"]);
+  assert.deepEqual(kids(aem.get(target)), ["atomic_a", "atomic_box"]);
+});
+
+test("an update keeps its record when a later component fails, and can clear values", async () => {
+  await write("root/container/container", [{ type: "title", name: "upd_a", title: "A", styles: ["Underline"] }, { type: "title", name: "upd_b", title: "B" }]);
+  const before = (await call("aem_receipts", { task: TASK })).length;
+  const r = await call("aem_update", { page: PAGE, dryRun: false, task: TASK, changes: [
+    { path: `${MAIN}/upd_a`, set: { "jcr:title": { expected: "A", value: "A2" } } },
+    { path: `${MAIN}/upd_b`, set: { "jcr:title": { expected: "B", value: "__FAIL__" } } },
+  ] });
+  assert.deepEqual(r.results.map((x) => x.action), ["updated", "failed"]);
+  assert.match(r.results[1].state, /unknown/);
+  const receipts = await call("aem_receipts", { task: TASK });
+  assert.equal(receipts.length, before + 1);
+  const saved = JSON.parse(readFileSync(r.receipt.file, "utf8"));
+  assert.deepEqual(saved.updates.map((u) => [u.path.split("/").pop(), !!u.error]), [["upd_a", false], ["upd_b", true]]);
+  assert.equal(saved.readback.ok, false);
+
+  const cleared = await call("aem_update", { page: PAGE, dryRun: false, task: TASK, changes: [{ path: `${MAIN}/upd_a`, styles: { expected: ["Underline"], value: [] } }] });
+  assert.equal(cleared.results[0].readback, "ok", JSON.stringify(cleared));
+  assert.equal(aem.get(`${MAIN}/upd_a`)["cq:styleIds"], undefined);
+});
+
+test("multifield rows are compared in order, whatever their node names", async () => {
+  await write("root/container/container", [{ type: "teaser", name: "cta", title: "T", actions: [{ link: PAGE, text: "One" }, { link: PAGE, text: "Two" }] }]);
+  // an author deleted and re-added a row in the dialog: the nodes are no longer item0, item1
+  const actions = aem.get(`${MAIN}/cta/actions`);
+  actions.item7 = actions.item1;
+  delete actions.item1;
+  const mark = aem.log.length;
+  const r = await call("aem_update", { page: PAGE, dryRun: false, task: TASK, changes: [{ path: `${MAIN}/cta`, set: { actions: { expected: [{ link: PAGE, text: "One" }, { link: PAGE, text: "Two" }], value: [{ link: PAGE, text: "Only" }] } } }] });
+  assert.equal(r.results[0].action, "updated", JSON.stringify(r));
+  assert.deepEqual(kids(aem.get(`${MAIN}/cta/actions`)), ["item0"]);
+  assert.equal(aem.log.slice(mark).filter((l) => l.method === "POST").length, 1);
+});
+
+test("ids must be unique on the page; template and position are checked before writing", async () => {
+  await write("root/container/container", [{ type: "title", name: "with_id", title: "X", id: "hero-title" }]);
+  const dup = await dry("root/container/container", [{ type: "title", title: "Y", id: "hero-title" }]);
+  assert.match(dup.errors.join("\n"), /id "hero-title" is already used on this page/);
+  const tpl = await dry("root/container/container", [{ type: "title", title: "Y" }], { template: "/conf/wknd/settings/wcm/templates/landing-page-template" });
+  assert.match(tpl.errors.join("\n"), /the plan was written for \/conf\/wknd\/settings\/wcm\/templates\/landing-page-template/);
+  const pos = await dry("root/container/container", [{ type: "title", title: "Y" }], { position: "before nothing_here" });
+  assert.match(pos.errors.join("\n"), /"nothing_here", which is not a child/);
+});
+
+test("asset search reads QueryBuilder's nested hits", async () => {
+  const r = await call("aem_find_assets", { roots: ["/content/dam/wknd-shared"] });
+  assert.deepEqual(r[0], { path: ASSET, format: "image/jpeg", width: 1600, height: 900 });
+});
+
+test("the HTTP client itself refuses writes outside the allowed roots and on the source instance", async () => {
+  const cfg = { url: aem.url, user: "agent", password: "pw" };
+  const mark = aem.log.length;
+  const guarded = new AemClient(cfg, { allowedRoots: ["/content/wknd"] });
+  await assert.rejects(() => guarded.postForm("/content/other/page", { a: "b" }), /outside AEM_ALLOWED_ROOTS/);
+  await assert.rejects(() => guarded.postJson("/api/assets/secret/x", {}), /outside AEM_ALLOWED_ROOTS/);
+  await assert.rejects(() => guarded.postForm("/content/wknd/../other", { a: "b" }), /may not contain '\.\.'/);
+  const source = new AemClient(cfg, undefined, "source");
+  await assert.rejects(() => source.postForm("/content/wknd/us", { a: "b" }), /read-only/);
+  assert.equal(aem.log.slice(mark).filter((l) => l.method !== "GET").length, 0);
+});

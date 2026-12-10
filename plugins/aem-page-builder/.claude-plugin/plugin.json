@@ -1,0 +1,81 @@
+{
+  "name": "aem-page-builder",
+  "displayName": "AEM 6.5 Page Builder",
+  "version": "0.2.1",
+  "description": "Build AEM 6.5 pages from Figma or migrate old pages as native authored content: discover what a page supports, dry-run a component plan, write it in one request, read back and keep receipts.",
+  "author": { "name": "TGAEM team" },
+  "keywords": ["aem", "aem-6.5", "figma", "migration", "mcp"],
+  "userConfig": {
+    "aem_url": {
+      "type": "string",
+      "title": "AEM author URL",
+      "description": "The author instance the agent works on, e.g. http://localhost:4502. Use a dev or sandbox author.",
+      "required": true,
+      "default": "http://localhost:4502"
+    },
+    "aem_user": {
+      "type": "string",
+      "title": "AEM user",
+      "description": "Your own author account, or a dedicated non-admin agent account. Leave empty if you use a login-token cookie instead.",
+      "default": ""
+    },
+    "aem_password": {
+      "type": "string",
+      "title": "AEM password",
+      "description": "Stored in your system's secure credential store, not in a settings file.",
+      "sensitive": true,
+      "default": ""
+    },
+    "aem_cookie": {
+      "type": "string",
+      "title": "Login-token cookie",
+      "description": "Only if the author has no basic auth (SSO): login-token=... copied from a signed-in browser. It expires.",
+      "sensitive": true,
+      "default": ""
+    },
+    "allowed_roots": {
+      "type": "string",
+      "title": "Writable paths",
+      "description": "Comma-separated content and DAM paths the agent may change, e.g. /content/travelguard/us/en/sandbox,/content/dam/travelguard/sandbox. Nothing outside these can be written. Empty = read-only.",
+      "default": ""
+    },
+    "allow_uploads": {
+      "type": "boolean",
+      "title": "Allow DAM uploads",
+      "description": "Lets the agent upload images to the DAM (still dry run by default).",
+      "default": false
+    },
+    "allow_publish": {
+      "type": "boolean",
+      "title": "Allow publishing",
+      "description": "Lets the agent activate pages. Leave off unless publishing is part of the job.",
+      "default": false
+    },
+    "source_url": {
+      "type": "string",
+      "title": "Old AEM author to migrate from",
+      "description": "Read-only. Leave empty if old pages are on the same instance or on a public site.",
+      "default": ""
+    },
+    "source_user": {
+      "type": "string",
+      "title": "Old AEM user",
+      "description": "Account for the old instance.",
+      "default": ""
+    },
+    "source_password": {
+      "type": "string",
+      "title": "Old AEM password",
+      "description": "Stored in your system's secure credential store.",
+      "sensitive": true,
+      "default": ""
+    },
+    "figma_token": {
+      "type": "string",
+      "title": "Figma access token",
+      "description": "Lets the server read Figma files directly. Not needed if you use Figma's own MCP server.",
+      "sensitive": true,
+      "default": ""
+    }
+  }
+}

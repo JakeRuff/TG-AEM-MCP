@@ -1,0 +1,441 @@
+import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { AemClient, AemError } from "./aem.js";
+import { ComponentRegistry } from "./dialog.js";
+import { PolicyResolver } from "./policy.js";
+import { BuildPlan, Compiled, PlanCompiler, checkReferences, convertField, getDeep, newSink } from "./plan.js";
+import { trimJcr } from "./jcr.js";
+
+export interface Receipt {
+  id: string;
+  kind: "build" | "update" | "page";
+  task: string;
+  createdAt: string;
+  target: string;
+  page: string;
+  parentPath?: string;
+  nodes: { path: string; intended: any; snapshot?: any; status: "created" | "missing" | "unknown" }[];
+  updates?: { path: string; before: Record<string, unknown>; after: Record<string, unknown>; error?: string }[];
+  readback: { ok: boolean; mismatches: string[] };
+  error?: string;
+}
+
+const META = /^(jcr:(created|createdBy|lastModified|lastModifiedBy|uuid|mixinTypes)|cq:(lastModified|lastModifiedBy)|:)/;
+/** Sling refuses requests with more than 10,000 parameters by default; stay well below. */
+const MAX_PARAMS = 8000;
+
+const isNode = (v: unknown): v is Record<string, any> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** Compare intended values against what AEM stored. Returns human-readable mismatches. */
+export function compareTree(intended: any, actual: any, path: string, out: string[] = []): string[] {
+  if (actual === undefined) {
+    out.push(`${path}: missing`);
+    return out;
+  }
+  const intendedChildren: string[] = [];
+  for (const [k, v] of Object.entries(intended)) {
+    if (META.test(k)) continue;
+    if (isNode(v)) {
+      intendedChildren.push(k);
+      compareTree(v, actual?.[k], `${path}/${k}`, out);
+    } else if (!sameValue(v, actual?.[k])) out.push(`${path}@${k}: expected ${JSON.stringify(v)}, found ${JSON.stringify(actual?.[k])}`);
+  }
+  if (intendedChildren.length > 1) {
+    const actualOrder = Object.keys(actual ?? {}).filter((k) => intendedChildren.includes(k));
+    if (actualOrder.join("|") !== intendedChildren.join("|")) out.push(`${path}: child order ${actualOrder.join(", ")} (expected ${intendedChildren.join(", ")})`);
+  }
+  return out;
+}
+
+export function sameValue(a: unknown, b: unknown): boolean {
+  if (Array.isArray(a) || Array.isArray(b)) {
+    const aa = Array.isArray(a) ? a : a === undefined || a === null ? [] : [a];
+    const bb = Array.isArray(b) ? b : b === undefined || b === null ? [] : [b];
+    return aa.length === bb.length && aa.every((x, i) => String(x) === String(bb[i]));
+  }
+  if (a === undefined || a === null || b === undefined || b === null) return (a ?? undefined) === (b ?? undefined);
+  return String(a) === String(b);
+}
+
+/** Deep equality ignoring authoring metadata. */
+export function sameTree(a: any, b: any): string[] {
+  const diffs: string[] = [];
+  const walk = (x: any, y: any, p: string) => {
+    const keys = new Set([...Object.keys(x ?? {}), ...Object.keys(y ?? {})].filter((k) => !META.test(k)));
+    for (const k of keys) {
+      const xv = x?.[k];
+      const yv = y?.[k];
+      if (isNode(xv) || isNode(yv)) {
+        if (!isNode(xv) || !isNode(yv)) diffs.push(`${p}/${k}: ${isNode(xv) ? "removed" : "added"}`);
+        else walk(xv, yv, `${p}/${k}`);
+      } else if (!sameValue(xv, yv)) diffs.push(`${p}@${k}: ${JSON.stringify(xv)} → ${JSON.stringify(yv)}`);
+    }
+  };
+  walk(a, b, "");
+  return diffs;
+}
+
+/** Multifield rows in order, without node names or node types (authors' rows are not always item0..n). */
+function rows(node: any): any[] {
+  if (!isNode(node)) return [];
+  return Object.values(node)
+    .filter(isNode)
+    .map((r) => {
+      const { "jcr:primaryType": _t, ...rest } = trimJcr(r);
+      return rest;
+    });
+}
+
+function sameRows(a: any[], b: any[]): boolean {
+  return a.length === b.length && a.every((r, i) => sameTree(r, b[i]).length === 0);
+}
+
+function pushValue(out: [string, string][], name: string, v: unknown) {
+  if (v === null || v === undefined) out.push([`${name}@Delete`, ""]);
+  else if (Array.isArray(v)) {
+    // A multi-value property with no values cannot be posted; removing it is what clears it.
+    if (!v.length) return void out.push([`${name}@Delete`, ""]);
+    for (const x of v) out.push([name, String(x)]);
+    out.push([`${name}@TypeHint`, "String[]"]);
+  } else if (typeof v === "boolean") {
+    out.push([name, String(v)], [`${name}@TypeHint`, "Boolean"]);
+  } else if (typeof v === "number") {
+    out.push([name, String(v)], [`${name}@TypeHint`, Number.isInteger(v) ? "Long" : "Double"]);
+  } else out.push([name, String(v)]);
+}
+
+/**
+ * Flatten a node tree into Sling POST parameters, in creation order: each node's type first, then
+ * its properties, then its children. Posted in one request, Sling creates the whole tree in one
+ * session save, so the tree is stored completely or not at all.
+ */
+export function flattenTree(prefix: string, tree: any, out: [string, string][] = []): [string, string][] {
+  out.push([`${prefix}/jcr:primaryType`, String(tree["jcr:primaryType"] ?? "nt:unstructured")]);
+  for (const [k, v] of Object.entries(tree)) if (k !== "jcr:primaryType" && !isNode(v) && v !== null && v !== undefined) pushValue(out, `${prefix}/${k}`, v);
+  for (const [k, v] of Object.entries(tree)) if (isNode(v)) flattenTree(`${prefix}/${k}`, v, out);
+  return out;
+}
+
+const newId = () => `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
+
+export class Builder {
+  private compiler: PlanCompiler;
+
+  constructor(private aem: AemClient, private registry: ComponentRegistry, private policies: PolicyResolver, private taskDir: string, private limits: { buildComponents: number; updateChanges: number }) {
+    this.compiler = new PlanCompiler(aem, registry, policies, limits.buildComponents);
+  }
+
+  saveReceipt(r: Receipt): string {
+    const dir = join(this.taskDir, safe(r.task), "receipts");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `${r.id}.json`);
+    writeFileSync(file, JSON.stringify(r, null, 2));
+    return file;
+  }
+
+  newReceipt(kind: Receipt["kind"], task: string, page: string): Receipt {
+    return { id: newId(), kind, task, createdAt: new Date().toISOString(), target: this.aem.cfg.url, page, nodes: [], readback: { ok: false, mismatches: [] } };
+  }
+
+  loadReceipt(task: string, id: string): Receipt {
+    const file = join(this.taskDir, safe(task), "receipts", `${safe(id)}.json`);
+    if (!existsSync(file)) throw new AemError(`Receipt not found: ${file}`);
+    return JSON.parse(readFileSync(file, "utf8"));
+  }
+
+  listReceipts(task: string) {
+    const dir = join(this.taskDir, safe(task), "receipts");
+    if (!existsSync(dir)) return [];
+    return readdirSync(dir)
+      .filter((f) => f.endsWith(".json"))
+      .sort()
+      .map((f) => {
+        const r: Receipt = JSON.parse(readFileSync(join(dir, f), "utf8"));
+        return { id: r.id, kind: r.kind, createdAt: r.createdAt, page: r.page, nodes: r.nodes.map((n) => n.path), updated: r.updates?.map((u) => u.path), readbackOk: r.readback.ok, error: r.error };
+      });
+  }
+
+  /** A write whose receipt cannot be saved must not happen: check the folder first. */
+  private assertCanRecord(task: string) {
+    const dir = join(this.taskDir, safe(task), "receipts");
+    try {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, ".writable"), "");
+    } catch (e: any) {
+      throw new AemError(`Cannot write receipts to ${dir} (${e.code ?? e.message}). Set AEM_TASK_DIR to a writable folder; nothing was changed in AEM.`);
+    }
+  }
+
+  saveEvidence(task: string, name: string, data: unknown): string {
+    const dir = join(this.taskDir, safe(task));
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, safe(name));
+    writeFileSync(file, typeof data === "string" ? data : JSON.stringify(data, null, 2));
+    return file;
+  }
+
+  async build(plan: BuildPlan, opts: { dryRun: boolean; task: string }) {
+    const compiled = await this.compiler.compile(plan);
+    for (const n of compiled.nodes) {
+      try {
+        this.aem.assertWritable(`${compiled.parentPath}/${n.name}`);
+      } catch (e: any) {
+        compiled.errors.push(e.message);
+      }
+    }
+    const params = compiled.nodes.reduce((n, node) => n + flattenTree(`./${node.name}`, node.tree).length, 0);
+    if (params > MAX_PARAMS) compiled.errors.push(`Plan needs ${params} form parameters; the limit for one atomic request is ${MAX_PARAMS}. Split it.`);
+    const report = {
+      dryRun: opts.dryRun,
+      valid: compiled.errors.length === 0,
+      page: compiled.page,
+      parent: compiled.parentPath,
+      components: compiled.count,
+      errors: compiled.errors,
+      warnings: compiled.warnings,
+      wouldCreate: compiled.nodes.map((n) => `${compiled.parentPath}/${n.name}`),
+    };
+    if (opts.dryRun) {
+      const file = this.saveEvidence(opts.task, `plan-${Date.now()}.json`, { plan, report, compiled: compiled.nodes });
+      return { ...report, tree: compiled.nodes, savedTo: file, next: report.valid ? "Re-run with dryRun: false to write." : "Fix the errors and re-run the dry run." };
+    }
+    if (!report.valid) throw new AemError(`Plan refused:\n- ${compiled.errors.join("\n- ")}`);
+    this.assertCanRecord(opts.task);
+    return this.write(compiled, plan, opts.task);
+  }
+
+  private async write(c: Compiled, plan: BuildPlan, task: string) {
+    // Last-moment parent comparison: refuse if the container changed since validation.
+    const now = await this.aem.getJson(c.parentPath, 1);
+    const nowChildren = Object.keys(now).filter((k) => isNode(now[k]));
+    if (nowChildren.join("|") !== c.parentSnapshot.children.join("|") || now["jcr:lastModified"] !== c.parentSnapshot.lastModified) {
+      throw new AemError(`Parent ${c.parentPath} changed since validation (children now: ${nowChildren.join(", ") || "none"}). Re-run the dry run.`);
+    }
+
+    const receipt = this.newReceipt("build", task, c.page);
+    receipt.parentPath = c.parentPath;
+    receipt.nodes = c.nodes.map((n) => ({ path: `${c.parentPath}/${n.name}`, intended: n.tree, status: "unknown" as const }));
+
+    try {
+      // One request for the whole plan: all components are stored, or none.
+      const pairs: [string, string][] = [];
+      for (const n of c.nodes) flattenTree(`./${n.name}`, n.tree, pairs);
+      await this.aem.postParams(c.parentPath, pairs);
+      // Placement is a separate step; content is already complete if it fails.
+      if (plan.position && plan.position !== "last") {
+        let prev: string | undefined;
+        for (const n of c.nodes) {
+          await this.aem.postParams(`${c.parentPath}/${n.name}`, [[":order", prev ? `after ${prev}` : plan.position]]);
+          prev = n.name;
+        }
+      }
+    } catch (e: any) {
+      receipt.error = e.message;
+    }
+
+    // Readback also runs after a failure, so anything that does exist is recorded, not assumed absent.
+    for (const node of receipt.nodes) {
+      try {
+        const actual = await this.aem.getJson(node.path, "infinity");
+        node.snapshot = trimJcr(actual);
+        node.status = "created";
+        compareTree(node.intended, actual, node.path, receipt.readback.mismatches);
+      } catch (e: any) {
+        node.status = e.status === 404 ? "missing" : "unknown";
+        if (!receipt.error) receipt.readback.mismatches.push(`${node.path}: not readable after write (${e.message})`);
+      }
+    }
+    if (!receipt.error && c.nodes.length > 1) {
+      const order = Object.keys(await this.aem.getJson(c.parentPath, 1)).filter((k) => c.nodes.some((n) => n.name === k));
+      if (order.join("|") !== c.nodes.map((n) => n.name).join("|")) receipt.readback.mismatches.push(`${c.parentPath}: new components are ordered ${order.join(", ")} (expected ${c.nodes.map((n) => n.name).join(", ")})`);
+    }
+    receipt.readback.ok = !receipt.error && receipt.readback.mismatches.length === 0;
+    const file = this.saveReceipt(receipt);
+    return {
+      written: !receipt.error,
+      error: receipt.error,
+      created: receipt.nodes.filter((n) => n.status === "created").map((n) => n.path),
+      readback: receipt.readback,
+      warnings: c.warnings,
+      receipt: { task, id: receipt.id, file },
+      editorUrl: `${this.aem.cfg.url}/editor.html${c.page}.html`,
+      next: "Verify visually in the browser (render-check, AEM.compare) at the agreed viewports.",
+    };
+  }
+
+  /** Delete what a build receipt created, keeping anything that changed since. */
+  async remove(task: string, receiptId: string, dryRun: boolean) {
+    const r = this.loadReceipt(task, receiptId);
+    if (r.kind !== "build") throw new AemError("Only build receipts can be removed.");
+    if (r.target !== this.aem.cfg.url) throw new AemError(`This receipt was written against ${r.target}; the server is connected to ${this.aem.cfg.url}.`);
+    const results: any[] = [];
+    for (const n of r.nodes) {
+      if (!n.snapshot) {
+        results.push({ path: n.path, action: "skip", reason: "not created by this build" });
+        continue;
+      }
+      this.aem.assertWritable(n.path);
+      const check = async () => {
+        try {
+          return sameTree(n.snapshot, trimJcr(await this.aem.getJson(n.path, "infinity")));
+        } catch (e: any) {
+          if (e.status === 404) return null;
+          throw e;
+        }
+      };
+      const diffs = await check();
+      if (diffs === null) results.push({ path: n.path, action: "skip", reason: "already gone" });
+      else if (diffs.length) results.push({ path: n.path, action: "keep", reason: "changed since the build", diffs: diffs.slice(0, 20) });
+      else if (dryRun) results.push({ path: n.path, action: "would delete" });
+      else {
+        const again = await check(); // compare again immediately before deleting
+        if (again && again.length === 0) {
+          await this.aem.postForm(n.path, { ":operation": "delete" });
+          results.push({ path: n.path, action: "deleted" });
+        } else results.push({ path: n.path, action: "keep", reason: "changed during removal", diffs: again?.slice(0, 20) });
+      }
+    }
+    if (!dryRun) this.saveEvidence(task, `remove-${receiptId}.json`, results);
+    return { dryRun, receipt: receiptId, results };
+  }
+
+  /**
+   * Update existing components. Every change states the value it expects to find; a component
+   * whose current value differs is skipped. Each component is written with one request, and one
+   * component failing does not stop the others or lose the record of what was done.
+   */
+  async update(
+    page: string,
+    changes: { path: string; set?: Record<string, { expected: unknown; value: unknown }>; styles?: { expected: string[]; value: string[] } }[],
+    opts: { dryRun: boolean; task: string }
+  ) {
+    const total = changes.reduce((n, c) => n + Object.keys(c.set ?? {}).length + (c.styles ? 1 : 0), 0);
+    if (total > this.limits.updateChanges) throw new AemError(`Update has ${total} changes; the limit is ${this.limits.updateChanges}.`);
+    if (!opts.dryRun) this.assertCanRecord(opts.task);
+    const ctx = await this.policies.pageContext(page);
+    const results: any[] = [];
+    const receipt = this.newReceipt("update", opts.task, ctx.page);
+    receipt.updates = [];
+    receipt.readback.ok = true;
+
+    for (const ch of changes) {
+      const entry = { path: ch.path, before: {} as Record<string, unknown>, after: {} as Record<string, unknown>, error: undefined as string | undefined };
+      let wrote = false;
+      try {
+        if (!ch.path.startsWith(`${ctx.page}/jcr:content/`)) {
+          results.push({ path: ch.path, action: "refused", errors: [`not a component of ${ctx.page}`] });
+          continue;
+        }
+        this.aem.assertWritable(ch.path);
+        const rel = ch.path.slice(`${ctx.page}/jcr:content/`.length);
+        const current = await this.aem.getJson(ch.path, "infinity");
+        const rt: string | undefined = current["sling:resourceType"];
+        if (!rt) {
+          results.push({ path: ch.path, action: "refused", errors: ["not a component (no sling:resourceType)"] });
+          continue;
+        }
+        const fields = await this.registry.fields(rt);
+        const sink = newSink();
+        const checks: ((actual: any) => string | undefined)[] = []; // readback, one per change
+        const pairs: [string, string][] = [];
+        const stale: string[] = [];
+
+        for (const [prop, { expected, value }] of Object.entries(ch.set ?? {})) {
+          const schema = fields.find((f) => f.property === prop);
+          if (!schema && !["id", "cq:panelTitle"].includes(prop)) {
+            sink.errors.push(`"${prop}" is not a dialog field of ${rt}.`);
+            continue;
+          }
+          const cur = getDeep(current, prop);
+          entry.before[prop] = isNode(cur) ? rows(cur) : cur;
+          entry.after[prop] = value;
+          if (schema?.composite) {
+            if (!sameRows(rows(convertField(schema, prop, expected ?? [], newSink(), ch.path)), rows(cur))) stale.push(prop);
+            const node = convertField(schema, prop, value ?? [], sink, ch.path) as any;
+            if (node) {
+              // Sling applies @Delete before it writes, so the rows are replaced within one request.
+              pairs.push([`./${prop}@Delete`, ""]);
+              flattenTree(`./${prop}`, node, pairs);
+              checks.push((actual) => (sameRows(rows(node), rows(getDeep(actual, prop))) ? undefined : `${ch.path}/${prop}: rows differ from what was written`));
+            }
+          } else {
+            if (!sameValue(convertField(schema, prop, expected, newSink(), ch.path), cur)) stale.push(prop);
+            const v = convertField(schema, prop, value, sink, ch.path);
+            const stored = v === "" || v === undefined ? null : v;
+            pushValue(pairs, `./${prop}`, stored);
+            if (schema?.rich && stored) pairs.push(["./textIsRich", "true"]);
+            checks.push((actual) => {
+              const a = getDeep(actual, prop);
+              const cleared = stored === null || (Array.isArray(stored) && !stored.length);
+              if (cleared) return a === undefined || (Array.isArray(a) && !a.length) ? undefined : `${ch.path}@${prop}: expected it to be removed, found ${JSON.stringify(a)}`;
+              return sameValue(stored, a) ? undefined : `${ch.path}@${prop}: expected ${JSON.stringify(stored)}, found ${JSON.stringify(a)}`;
+            });
+          }
+        }
+        if (ch.styles) {
+          const pol = await this.policies.policyFor(ctx, rel, rt);
+          if (!pol) sink.errors.push(`The template maps no policy for ${rt} here; styles cannot be resolved.`);
+          else {
+            const groups = this.policies.styleGroups(pol.node);
+            const exp = this.policies.resolveStyles(groups, ch.styles.expected);
+            const val = this.policies.resolveStyles(groups, ch.styles.value);
+            sink.errors.push(...exp.errors, ...val.errors);
+            const curIds = [current["cq:styleIds"] ?? []].flat().map(String);
+            if (!sameValue([...exp.ids].sort(), [...curIds].sort())) stale.push(`styles (current: ${this.policies.labelsFor(groups, curIds).join(", ") || "none"})`);
+            pushValue(pairs, "./cq:styleIds", val.ids);
+            checks.push((actual) => (sameValue(val.ids, actual?.["cq:styleIds"]) ? undefined : `${ch.path}@cq:styleIds: expected ${JSON.stringify(val.ids)}, found ${JSON.stringify(actual?.["cq:styleIds"])}`));
+            entry.before["cq:styleIds"] = curIds;
+            entry.after["cq:styleIds"] = val.ids;
+          }
+        }
+        await checkReferences(this.aem, sink);
+
+        if (sink.errors.length) {
+          results.push({ path: ch.path, action: "refused", errors: sink.errors, warnings: sink.warnings });
+          continue;
+        }
+        if (stale.length) {
+          results.push({ path: ch.path, action: "skipped", reason: `current value differs from expected: ${stale.join(", ")}` });
+          continue;
+        }
+        if (opts.dryRun) {
+          results.push({ path: ch.path, action: "would update", set: entry.after, warnings: sink.warnings });
+          continue;
+        }
+
+        // Re-read immediately before writing.
+        const fresh = await this.aem.getJson(ch.path, "infinity");
+        if (sameTree(trimJcr(current), trimJcr(fresh)).length) {
+          results.push({ path: ch.path, action: "skipped", reason: "component changed during the update" });
+          continue;
+        }
+        wrote = true;
+        await this.aem.postParams(ch.path, pairs);
+
+        const readback = await this.aem.getJson(ch.path, "infinity");
+        const mismatches = checks.map((c) => c(readback)).filter((m): m is string => !!m);
+        receipt.readback.mismatches.push(...mismatches);
+        receipt.updates.push(entry);
+        results.push({ path: ch.path, action: "updated", readback: mismatches.length ? mismatches : "ok" });
+      } catch (e: any) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (wrote) {
+          // The write may or may not have landed: record it so it can be checked by hand.
+          entry.error = msg;
+          receipt.updates.push(entry);
+          receipt.readback.mismatches.push(`${ch.path}: ${msg}`);
+        }
+        results.push({ path: ch.path, action: "failed", error: msg, state: wrote ? "unknown — read the component before retrying" : "unchanged" });
+      }
+    }
+    receipt.readback.ok = receipt.readback.mismatches.length === 0;
+    let file: string | undefined;
+    if (!opts.dryRun && receipt.updates.length) file = this.saveReceipt(receipt);
+    return { dryRun: opts.dryRun, results, receipt: file ? { task: opts.task, id: receipt.id, file } : undefined };
+  }
+}
+
+function safe(s: string) {
+  return s.replace(/[^a-zA-Z0-9._-]+/g, "-").slice(0, 80) || "default";
+}

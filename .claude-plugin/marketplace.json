@@ -1,0 +1,12 @@
+{
+  "name": "tgaem-plugins",
+  "owner": { "name": "TGAEM team" },
+  "metadata": { "description": "Internal Claude Code plugins for AEM work" },
+  "plugins": [
+    {
+      "name": "aem-page-builder",
+      "source": "./plugins/aem-page-builder",
+      "description": "Build AEM 6.5 pages from Figma or migrate old pages as native content."
+    }
+  ]
+}
