@@ -1,0 +1,99 @@
+# Install and use the AEM 6.5 Page Builder plugin
+
+## Once, for the team (whoever owns this repo)
+
+1. This repository, `JakeRuff/TG-AEM-MCP`, is the marketplace.
+2. In the TGAEM-Styles repository, commit `.claude/settings.json` with the marketplace, the plugin and the permission rules:
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "tgaem-plugins": {
+      "source": { "source": "github", "repo": "JakeRuff/TG-AEM-MCP" }
+    }
+  },
+  "enabledPlugins": {
+    "aem-page-builder@tgaem-plugins": true
+  },
+  "permissions": {
+    "allow": [
+      "mcp__plugin_aem-page-builder_aem__aem_info",
+      "mcp__plugin_aem-page-builder_aem__aem_inventory",
+      "mcp__plugin_aem-page-builder_aem__aem_get_component",
+      "mcp__plugin_aem-page-builder_aem__aem_list_templates",
+      "mcp__plugin_aem-page-builder_aem__aem_list_pages",
+      "mcp__plugin_aem-page-builder_aem__aem_get_page",
+      "mcp__plugin_aem-page-builder_aem__aem_map_page",
+      "mcp__plugin_aem-page-builder_aem__aem_find_assets",
+      "mcp__plugin_aem-page-builder_aem__aem_recipes",
+      "mcp__plugin_aem-page-builder_aem__aem_receipts",
+      "mcp__plugin_aem-page-builder_aem__aem_check_page",
+      "mcp__plugin_aem-page-builder_aem__aem_save_evidence",
+      "mcp__plugin_aem-page-builder_aem__figma_get_design"
+    ],
+    "ask": [
+      "mcp__plugin_aem-page-builder_aem__aem_build",
+      "mcp__plugin_aem-page-builder_aem__aem_update",
+      "mcp__plugin_aem-page-builder_aem__aem_remove",
+      "mcp__plugin_aem-page-builder_aem__aem_create_page",
+      "mcp__plugin_aem-page-builder_aem__aem_upload_assets",
+      "mcp__plugin_aem-page-builder_aem__figma_export_to_dam",
+      "mcp__plugin_aem-page-builder_aem__aem_publish"
+    ]
+  }
+}
+```
+
+Reads then run without prompts and every write asks first. A dry run of a write tool asks too, because permission rules can't see arguments. If your git host is not GitHub, add the marketplace by hand instead (step 2 below, with your repo's clone URL).
+
+## Each developer
+
+**Needs:** Node.js 18 or newer (`node -v`), the Claude Code VS Code extension, and an AEM author account that is not admin.
+
+1. **Open TGAEM-Styles in VS Code** and start a Claude Code conversation. Claude Code offers the team marketplace and plugin from the repo's settings; accept both.
+2. **No prompt?** Type `/plugins` in the prompt box, add the marketplace `JakeRuff/TG-AEM-MCP` (or its git URL), then install **AEM 6.5 Page Builder**.
+3. **Fill in the settings form** when it opens, or later via `/plugins` → AEM 6.5 Page Builder → **More actions** → **Configure options**:
+
+   | Setting | What to enter |
+   | --- | --- |
+   | AEM author URL | Your dev or sandbox author, e.g. `http://localhost:4502` |
+   | AEM user / password | Your author account. The password goes to your system's secure credential store |
+   | Login-token cookie | Only if the author has no basic auth (SSO). Copy `login-token=...` from a signed-in browser; it expires |
+   | Writable paths | Start with one sandbox page and one DAM folder, comma-separated. Empty = read-only |
+   | Allow DAM uploads / publishing | Leave off unless the job needs them |
+   | Old AEM author, Figma token | Optional |
+
+4. **Start a new conversation** (settings are read at start) and run `/aem-page-builder:check-setup`. It should report the author as connected and list your writable paths.
+
+Receipts and evidence go to `agents/.tmp/` and the team recipes are read from `agents/aem/recipes/` in the open project, automatically.
+
+## Use it
+
+Ask in plain words, Claude picks the tools:
+
+- "What can I put in the main container of /content/travelguard/us/en/sandbox?"
+- "Add a hero teaser and a two-column text section to that page. Dry run first."
+- "Undo the last build for task tg-hero-1210."
+
+Or run a guided workflow:
+
+```
+/aem-page-builder:build-from-figma https://www.figma.com/design/KEY/File?node-id=12-345 /content/travelguard/us/en/sandbox tg-hero-1210
+/aem-page-builder:migrate-page /content/travelguard/us/en/old-page /content/travelguard/us/en/sandbox tg-migrate-1210
+```
+
+Claude always shows the dry run first. Approve the write when the plan looks right; it is stored in one request, read back, and a receipt is saved under `agents/.tmp/<task>/receipts/`.
+
+## If something is wrong
+
+| Symptom | Fix |
+| --- | --- |
+| check-setup says the author is unreachable | Check the URL and that the author is running. Change it in Configure options, then start a new conversation |
+| 401 or 403 | Wrong user or password, or the account lacks rights on that path |
+| "redirected … expired session" | The login-token cookie expired. Paste a fresh one |
+| Writes refused "outside AEM_ALLOWED_ROOTS" | Add the path to Writable paths |
+| The aem tools are missing | Type `/mcp` and check the plugin's `aem` server shows Connected. If it shows Failed, check `node -v` is 18 or newer |
+
+## Updating
+
+The owner rebuilds the server (`server-src/README.md`), raises `version` in `plugins/aem-page-builder/.claude-plugin/plugin.json` and pushes. Teammates get the update from `/plugins`. Your settings are kept.

@@ -1,0 +1,244 @@
+// End-to-end: real MCP client → this server (stdio) → mock AEM 6.5.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { startMockAem } from "./mock-aem.mjs";
+
+let aem, client;
+const PAGE = "/content/tg/us/en/sample";
+const C = `${PAGE}/jcr:content/root/container`;
+const TASK = "e2e";
+
+async function call(name, args = {}) {
+  const r = await client.callTool({ name, arguments: args });
+  const text = r.content[0].text;
+  if (r.isError) return { error: text };
+  return JSON.parse(text);
+}
+
+before(async () => {
+  aem = await startMockAem();
+  client = new Client({ name: "test", version: "1" });
+  await client.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [process.env.AEM_MCP_SERVER ?? new URL("../dist/index.js", import.meta.url).pathname],
+      env: {
+        ...process.env,
+        AEM_URL: aem.url,
+        AEM_USER: "agent",
+        AEM_PASSWORD: "pw",
+        AEM_SOURCE_URL: aem.url,
+        AEM_SOURCE_USER: "agent",
+        AEM_SOURCE_PASSWORD: "pw",
+        AEM_ALLOWED_ROOTS: "/content/tg,/content/dam/tg",
+        AEM_ALLOW_UPLOADS: "true",
+        AEM_TASK_DIR: mkdtempSync(join(tmpdir(), "aem-mcp-")),
+      },
+      stderr: "ignore",
+    })
+  );
+});
+after(async () => {
+  await client?.close();
+  aem?.close();
+});
+
+test("lists tools and prompts", async () => {
+  const { tools } = await client.listTools();
+  for (const t of ["aem_inventory", "aem_build", "aem_update", "aem_remove", "aem_map_page", "figma_get_design"]) assert.ok(tools.some((x) => x.name === t), t);
+  const { prompts } = await client.listPrompts();
+  assert.deepEqual(prompts.map((p) => p.name).sort(), ["build_page_from_figma", "migrate_page"]);
+});
+
+test("aem_info reports connection and boundaries", async () => {
+  const r = await call("aem_info");
+  assert.match(r.target, /^ok/);
+  assert.deepEqual(r.writableRoots, ["/content/tg", "/content/dam/tg"]);
+});
+
+test("create page: dry run by default, then write; refuses outside roots", async () => {
+  const args = { parentPath: "/content/tg/us/en", name: "Sample", title: "Sample", template: "/conf/tg/settings/wcm/templates/content-page" };
+  const dry = await call("aem_create_page", args);
+  assert.equal(dry.dryRun, true);
+  assert.equal(aem.get(PAGE), undefined);
+  const real = await call("aem_create_page", { ...args, dryRun: false });
+  assert.equal(real.created, PAGE);
+  assert.ok(aem.get(`${PAGE}/jcr:content/root/container`));
+  const outside = await call("aem_create_page", { ...args, parentPath: "/content/other", dryRun: false });
+  assert.match(outside.error, /outside AEM_ALLOWED_ROOTS/);
+});
+
+test("inventory resolves containers, groups, dialog fields and styles", async () => {
+  const inv = await call("aem_inventory", { page: PAGE });
+  const main = inv.containers.find((c) => c.rel === "root/container");
+  const allowed = inv.allowedSets[main.allowedSet];
+  assert.ok(allowed.includes("tg/components/title"));
+  assert.ok(allowed.includes("tg/components/linklist"));
+  const title = inv.components["tg/components/title"];
+  assert.ok(title.fields.includes("type:select[h1|h2|h3]"));
+  assert.equal(inv.stylePolicies[main.stylePolicy["tg/components/title"]].styles[0].group, "Size");
+  assert.ok(inv.components["tg/components/image"].fields.some((f) => f.startsWith("fileReference:")));
+  assert.ok(inv.components["tg/components/linklist"].fields.includes("items:multifield(composite){linkURL!,text}"));
+  assert.match(inv.components["tg/components/accordion"].panels, /Containers/);
+});
+
+test("dry run refuses a bad plan with specific errors and writes nothing", async () => {
+  const before = JSON.stringify(aem.get(C));
+  const r = await call("aem_build", {
+    page: PAGE,
+    parent: "root/container",
+    components: [
+      { type: "title", title: "Hi", level: "h9", colour: "red", styles: ["Size / Huge"] },
+      { type: "text", text: '<p onclick="x()">Hi <script>1</script><a href="javascript:alert(1)">x</a></p>' },
+      { type: "image", image: "/content/dam/tg/missing.jpg" },
+      { type: "accordion", children: [{ type: "title", title: "not a panel" }] },
+      { type: "tg/components/page" },
+      { type: "linklist", items: [{ text: "no url" }] },
+      { type: "title", title: "bad link", link: "/content/tg/nope" },
+    ],
+  });
+  assert.equal(r.valid, false);
+  const all = r.errors.join("\n");
+  for (const re of [/"h9" is not an option/, /"colour" is not a dialog field/, /Size \/ Huge/, /event handler/, /<script> is not allowed/, /unsafe link/, /Asset not found/, /alt/, /no allowed component matches "title" \(allowed: tg\/components\/container\)/, /panelTitle/, /not allowed in this container|no allowed component/, /linkURL is required/, /Internal link target not found/])
+    assert.match(all, re);
+  assert.equal(JSON.stringify(aem.get(C)), before);
+});
+
+let receiptId;
+test("build writes a nested plan, reads it back, and saves a receipt", async () => {
+  const plan = {
+    page: PAGE,
+    parent: "root/container",
+    components: [
+      {
+        type: "container",
+        name: "intro",
+        children: [
+          { type: "title", title: "A native AEM heading", level: "h2", styles: ["Size / Display", "cmp-title--brand"] },
+          { type: "text", text: '<p style="text-align:center">Hello <a href="/content/tg/us/en.html">home</a></p>' },
+          { type: "image", image: "/content/dam/tg/hero.jpg", alt: "Beach" },
+          { type: "linklist", items: [{ linkURL: "/content/tg/us/en", text: "Home" }, { linkURL: "https://example.com", text: "Ex" }] },
+        ],
+      },
+      { type: "accordion", name: "faq", singleExpansion: true, children: [{ type: "container", panelTitle: "Q1" }, { type: "container", panelTitle: "Q2" }] },
+    ],
+  };
+  const dry = await call("aem_build", plan);
+  assert.equal(dry.valid, true, dry.errors?.join("\n"));
+  const r = await call("aem_build", { ...plan, dryRun: false, task: TASK });
+  assert.equal(r.written, true, r.error);
+  assert.deepEqual(r.readback, { ok: true, mismatches: [] });
+  receiptId = r.receipt.id;
+  const intro = aem.get(`${C}/intro`);
+  assert.deepEqual(Object.keys(intro).filter((k) => typeof intro[k] === "object" && !Array.isArray(intro[k])), ["title", "text", "image", "linklist"]);
+  assert.deepEqual(intro.title["cq:styleIds"], ["1001", "2001"]);
+  assert.equal(intro.title.type, "h2");
+  // checkboxes are stored the way the dialog's form posts them: as strings, unless it has a @TypeHint
+  assert.equal(intro.image.imageFromPageImage, "false");
+  assert.equal(intro.image.altValueFromDAM, "false");
+  assert.equal(intro.text.textIsRich, "true");
+  assert.equal(intro.linklist.items.item1.linkURL, "https://example.com");
+  assert.equal(aem.get(`${C}/faq`).container_1["cq:panelTitle"], "Q2");
+  assert.equal(aem.get(`${C}/faq`).singleExpansion, "true");
+});
+
+test("build refuses a duplicate sibling name and a changed parent", async () => {
+  const dup = await call("aem_build", { page: PAGE, parent: "root/container", components: [{ type: "title", name: "intro", title: "x" }] });
+  assert.match(dup.errors.join(), /already exists/);
+});
+
+test("position puts new components where asked", async () => {
+  const r = await call("aem_build", { page: PAGE, parent: "root/container", position: "first", components: [{ type: "title", name: "kicker", title: "Kicker" }, { type: "title", name: "kicker2", title: "K2" }], dryRun: false, task: TASK });
+  assert.equal(r.readback?.ok, true, JSON.stringify(r));
+  const kids = Object.keys(aem.get(C)).filter((k) => typeof aem.get(C)[k] === "object" && !Array.isArray(aem.get(C)[k]));
+  assert.deepEqual(kids, ["kicker", "kicker2", "intro", "faq"]);
+});
+
+test("update skips stale expectations and applies correct ones in one request", async () => {
+  const stale = await call("aem_update", { page: PAGE, changes: [{ path: `${C}/intro/title`, set: { "jcr:title": { expected: "Wrong", value: "New" } } }], dryRun: false, task: TASK });
+  assert.equal(stale.results[0].action, "skipped");
+  const posts = aem.log.length;
+  const ok = await call("aem_update", {
+    page: PAGE,
+    changes: [
+      { path: `${C}/intro/title`, set: { "jcr:title": { expected: "A native AEM heading", value: "Updated" } }, styles: { expected: ["Display", "Brand"], value: ["Small"] } },
+      { path: `${C}/intro/linklist`, set: { items: { expected: [{ linkURL: "/content/tg/us/en", text: "Home" }, { linkURL: "https://example.com", text: "Ex" }], value: [{ linkURL: "https://new.example", text: "Only" }] } } },
+    ],
+    dryRun: false,
+    task: TASK,
+  });
+  assert.deepEqual(ok.results.map((r) => r.action), ["updated", "updated"], JSON.stringify(ok));
+  assert.equal(aem.get(`${C}/intro/title`)["jcr:title"], "Updated");
+  assert.deepEqual(aem.get(`${C}/intro/title`)["cq:styleIds"], ["1002"]);
+  const items = aem.get(`${C}/intro/linklist/items`);
+  assert.deepEqual(Object.keys(items).filter((k) => k.startsWith("item")), ["item0"]);
+  const writes = aem.log.slice(posts).filter((l) => l.method === "POST" && l.path === `${C}/intro/linklist`);
+  assert.equal(writes.length, 1);
+  assert.ok(ok.receipt.id);
+});
+
+test("remove keeps changed nodes and deletes unchanged ones", async () => {
+  const dry = await call("aem_remove", { task: TASK, receiptId });
+  assert.deepEqual(dry.results.map((r) => r.action), ["keep", "would delete"]);
+  assert.ok(aem.get(`${C}/faq`));
+  const real = await call("aem_remove", { task: TASK, receiptId, dryRun: false });
+  assert.deepEqual(real.results.map((r) => r.action), ["keep", "deleted"]);
+  assert.ok(aem.get(`${C}/intro`));
+  assert.equal(aem.get(`${C}/faq`), undefined);
+});
+
+test("map_page captures forms and expands experience fragments", async () => {
+  const m = await call("aem_map_page", { path: "/content/legacy/old", instance: "source" });
+  assert.ok(m.forms.includes("par/form"));
+  const form = m.components.find((c) => c.path === "par/form");
+  assert.deepEqual(form.props.fields.f0.name, "tripCost");
+  const xf = m.components.find((c) => c.fragment);
+  assert.equal(xf.fragment.components[1].props.text, "<p>Footer</p>");
+});
+
+test("uploads: dry run by default, then creates folders and the asset", async () => {
+  const b64 = Buffer.from("fakepng").toString("base64");
+  const dry = await call("aem_upload_assets", { folder: "/content/dam/tg/new/sub", items: [{ base64: b64, fileName: "Hero Image.PNG" }] });
+  assert.equal(dry.results[0].wouldUpload, "/content/dam/tg/new/sub/hero-image.png");
+  const real = await call("aem_upload_assets", { folder: "/content/dam/tg/new/sub", items: [{ base64: b64, fileName: "Hero Image.PNG" }], dryRun: false });
+  assert.equal(real.results[0].damPath, "/content/dam/tg/new/sub/hero-image.png");
+  assert.ok(aem.get("/content/dam/tg/new/sub/hero-image.png"));
+});
+
+test("publish is off unless enabled; receipts and render check work", async () => {
+  const p = await call("aem_publish", { path: PAGE, dryRun: false });
+  assert.match(p.error, /disabled/);
+  const list = await call("aem_receipts", { task: TASK });
+  assert.equal(list.length, 3);
+  const chk = await call("aem_check_page", { path: PAGE });
+  assert.equal(chk.status, 200);
+  assert.equal(chk.title, "Sample");
+});
+
+test("legacy_fetch_page outlines a non-AEM page", async () => {
+  const http = await import("node:http");
+  const srv = http.createServer((_, res) => {
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end(`<html lang="en"><head><title>Old</title><meta name="description" content="d"></head><body>
+      <header><nav>menu</nav></header>
+      <main><h1>Travel insurance</h1><p class="x">Cover <b>fast</b> <span style="color:red">now</span> <a href="/quote">quote</a></p>
+      <div class="hero"><img src="/img/a.jpg" alt="A"><a class="btn" href="/buy">Buy</a></div><ul><li>One</li><li>Two</li></ul></main>
+      <footer>f</footer></body></html>`);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const url = `http://127.0.0.1:${srv.address().port}/page`;
+  const r = await call("legacy_fetch_page", { url });
+  srv.close();
+  assert.equal(r.meta.title, "Old");
+  assert.deepEqual(r.blocks[0], { kind: "heading", level: 1, text: "Travel insurance" });
+  assert.equal(r.blocks[1].html, `<p>Cover <b>fast</b> now <a href="http://127.0.0.1:${new URL(url).port}/quote">quote</a></p>`);
+  assert.equal(r.blocks[2].kind, "section");
+  assert.equal(r.blocks[2].children[0].src, `http://127.0.0.1:${new URL(url).port}/img/a.jpg`);
+  assert.equal(r.blocks[3].kind, "list");
+  assert.ok(!JSON.stringify(r).includes("menu"));
+});

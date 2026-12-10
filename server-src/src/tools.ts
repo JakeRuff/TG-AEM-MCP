@@ -1,0 +1,669 @@
+import { z } from "zod";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { AemClient, AemError } from "./aem.js";
+import type { Config } from "./config.js";
+import { ComponentRegistry, FieldSchema } from "./dialog.js";
+import { PolicyResolver } from "./policy.js";
+import { Builder } from "./build.js";
+import { FigmaClient, parseFigmaUrl, simplify } from "./figma.js";
+import { extractLegacyPage } from "./legacy.js";
+import { mapPage } from "./migrate.js";
+import { nodeName, resourceTypes, trimJcr } from "./jcr.js";
+
+const MAX_CHARS = 90_000;
+
+function ok(data: unknown) {
+  let text = typeof data === "string" ? data : JSON.stringify(data, null, 1);
+  if (text.length > MAX_CHARS) text = text.slice(0, MAX_CHARS) + `\n…[truncated ${text.length - MAX_CHARS} chars — narrow the request]`;
+  return { content: [{ type: "text" as const, text }] };
+}
+function fail(e: unknown) {
+  const msg = e instanceof AemError ? `${e.message}${e.body ? `\n${e.body}` : ""}` : e instanceof Error ? e.message : String(e);
+  return { content: [{ type: "text" as const, text: `ERROR: ${msg}` }], isError: true };
+}
+function wrap<A>(fn: (args: A) => Promise<unknown>) {
+  return async (args: A) => {
+    try {
+      return ok(await fn(args));
+    } catch (e) {
+      return fail(e);
+    }
+  };
+}
+
+const instanceArg = z.enum(["target", "source"]).default("target").describe("'target' = the AEM 6.5 author you build in; 'source' = an older AEM to migrate from (read-only, AEM_SOURCE_URL)");
+const dryRunArg = z.boolean().default(true).describe("Default true: validate and report only. Pass false to write, after the dry run is clean and the change is in the user's scope.");
+const taskArg = z.string().default("default").describe("Task id; receipts and evidence are stored under <AEM_TASK_DIR>/<task>/");
+
+/**
+ * Short field signature for inventories, e.g. "type:select[h1|h2]" or "actions:multifield{link!,text!}".
+ * "!" = required, "!?" = required only in some dialog states, "~" after options = the policy may narrow them.
+ */
+function sig(f: FieldSchema): string {
+  let s = `${f.property}:${f.widget}`;
+  if (f.required) s += f.conditional ? "!?" : "!";
+  if (f.options) s += `[${f.options.map((o) => o.value).join("|")}]${f.dynamicOptions ? "~" : ""}`;
+  else if (f.dynamicOptions) s += "[options from policy]";
+  if (f.subfields) s += `{${f.subfields.map((x) => x.property + (x.required ? "!" : "")).join(",")}}`;
+  return s;
+}
+
+/** QueryBuilder returns relative p.properties nested ({"jcr:content":{"metadata":{…}}}); older setups flat. Read either. */
+function hitProp(hit: any, rel: string): unknown {
+  if (hit?.[rel] !== undefined) return hit[rel];
+  return rel.split("/").reduce((n: any, k) => (n && typeof n === "object" ? n[k] : undefined), hit);
+}
+
+export function registerTools(server: McpServer, cfg: Config) {
+  const target = new AemClient(cfg.target, { allowedRoots: cfg.allowedRoots }, "target");
+  const source = cfg.source ? new AemClient(cfg.source, undefined, "source") : undefined;
+  const registry = new ComponentRegistry(target);
+  const policies = new PolicyResolver(target);
+  const builder = new Builder(target, registry, policies, cfg.taskDir, cfg.limits);
+  const figma = new FigmaClient(cfg.figmaToken);
+  const pick = (i: "target" | "source") => {
+    if (i === "source") {
+      if (!source) throw new Error("No source AEM configured. Set AEM_SOURCE_URL and its credentials.");
+      return source;
+    }
+    return target;
+  };
+
+  // ------------------------------------------------------------------ discovery
+
+  server.registerTool(
+    "aem_info",
+    {
+      title: "Connection and guardrails",
+      description: "Check the AEM connection(s) and show the server's write boundaries (writable roots, uploads, publishing) and task directory. Call first.",
+      inputSchema: {},
+    },
+    wrap(async () => {
+      const check = async (c?: AemClient) => {
+        if (!c) return "not configured";
+        try {
+          await c.getJson("/content", 0);
+          return `ok (${c.cfg.url})`;
+        } catch (e: any) {
+          return `FAILED: ${e.message}`;
+        }
+      };
+      return {
+        target: await check(target),
+        source: await check(source),
+        figma: cfg.figmaToken ? "REST token set" : "no FIGMA_TOKEN (use the browser Figma workflow)",
+        writableRoots: cfg.allowedRoots.length ? cfg.allowedRoots : "NONE — writes disabled until AEM_ALLOWED_ROOTS is set",
+        uploads: cfg.allowUploads,
+        publish: cfg.allowPublish,
+        policyWrites: "not available in this server (use policy.js with explicit authorization)",
+        taskDir: cfg.taskDir,
+        recipes: cfg.recipesDir ?? "none (set AEM_RECIPES_DIR)",
+        limits: cfg.limits,
+      };
+    })
+  );
+
+  server.registerTool(
+    "aem_inventory",
+    {
+      title: "What this page supports",
+      description:
+        "Discover a page's capabilities before planning: its template, every layout container with the components its policy allows, each component's deployed dialog fields, and the style options that apply in each container (the same component can have different styles in different containers). Lists are shared by reference: a container names an allowedSet and, per component, a stylePolicy. Field notation: name:widget, '!' required, '!?' required only in some dialog states, [options], '~' options may be narrowed by the policy, {multifield subfields}.",
+      inputSchema: {
+        page: z.string().describe("e.g. /content/travelguard/us/en/sample"),
+        includeFields: z.boolean().default(true),
+        includeStyles: z.boolean().default(true),
+        refresh: z.boolean().default(false).describe("Forget cached dialogs, components and policies first (after a deployment)"),
+      },
+    },
+    wrap(async ({ page, includeFields, includeStyles, refresh }: { page: string; includeFields: boolean; includeStyles: boolean; refresh: boolean }) => {
+      if (refresh) {
+        registry.clear();
+        policies.clear();
+      }
+      const ctx = await policies.pageContext(page);
+      const containers: any[] = [];
+      const allowedSets: Record<string, string[]> = {};
+      const setKeys = new Map<string, string>();
+      const stylePolicies: Record<string, any> = {};
+      const policyKeys = new Map<string, string>(); // policy path → short key ("" = nothing to show)
+      const components: Record<string, any> = {};
+
+      const walk = async (node: any, rel: string) => {
+        for (const [k, v] of Object.entries<any>(node)) {
+          if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+          const r = rel ? `${rel}/${k}` : k;
+          const rt = v["sling:resourceType"];
+          const c = typeof rt === "string" ? await registry.component(rt) : null;
+          if (c?.isContainer) {
+            const pol = await policies.policyFor(ctx, r, rt);
+            const allowed = pol ? await policies.allowedComponents(pol.node) : null;
+            const entry: any = { rel: r, resourceType: rt, children: Object.keys(v).filter((x) => v[x] && typeof v[x] === "object" && !Array.isArray(v[x])), policy: pol?.path ?? null };
+            if (!allowed) entry.allowed = ctx.editable ? "unknown (the template maps no policy here)" : "unknown (static template)";
+            else {
+              const sigKey = allowed.resourceTypes.join("|");
+              if (!setKeys.has(sigKey)) {
+                setKeys.set(sigKey, `set${setKeys.size + 1}`);
+                allowedSets[setKeys.get(sigKey)!] = allowed.resourceTypes;
+              }
+              entry.allowedSet = setKeys.get(sigKey);
+              if (allowed.groups.length) entry.allowedGroups = allowed.groups;
+              const styles: Record<string, string> = {};
+              for (const art of allowed.resourceTypes) {
+                const info = await registry.component(art);
+                if (!info) {
+                  components[art] ??= { error: "listed in the policy but not deployed" };
+                  continue;
+                }
+                if (!components[art]) {
+                  const e: any = { title: info.title, group: info.group, container: info.isContainer || undefined };
+                  if (["accordion", "tabs", "carousel"].some((n) => info.chain.some((x) => x.startsWith(`core/wcm/components/${n}/`)))) e.panels = "children must be Containers with panelTitle";
+                  if (includeFields) e.fields = (await registry.fields(art)).map(sig);
+                  components[art] = e;
+                }
+                if (!includeStyles) continue;
+                // policy of a component an author would add to this container
+                const cp = await policies.policyFor(ctx, `${r}/__new__`, art);
+                if (!cp) continue;
+                if (!policyKeys.has(cp.path)) {
+                  const groups = policies.styleGroups(cp.node);
+                  const settings = policies.settings(cp.node);
+                  if (!groups.length && !Object.keys(settings).length) {
+                    policyKeys.set(cp.path, "");
+                  } else {
+                    const key = `p${Object.keys(stylePolicies).length + 1}`;
+                    policyKeys.set(cp.path, key);
+                    stylePolicies[key] = { path: cp.path, title: cp.node["jcr:title"], styles: groups.map((g) => ({ group: g.label, multiple: g.multiple, options: g.styles.map((st) => `${st.label} (${st.classes})`) })), settings: Object.keys(settings).length ? settings : undefined };
+                  }
+                }
+                if (policyKeys.get(cp.path)) styles[art] = policyKeys.get(cp.path)!;
+              }
+              if (Object.keys(styles).length) entry.stylePolicy = styles;
+            }
+            containers.push(entry);
+          }
+          await walk(v, r);
+        }
+      };
+      await walk(ctx.content, "");
+      return { page: ctx.page, template: ctx.template, editableTemplate: ctx.editable, containers, allowedSets, components, stylePolicies: includeStyles ? stylePolicies : undefined };
+    })
+  );
+
+  server.registerTool(
+    "aem_get_component",
+    {
+      title: "Component details",
+      description:
+        "Full dialog schema for one component (labels, options, multifield subfields, tabs, conditional and policy-driven fields), its super-type chain, and one real usage from existing content. With a page: the policy, styles and settings that apply in the given container, plus every other container where the template maps a different policy for it.",
+      inputSchema: {
+        resourceType: z.string(),
+        page: z.string().optional().describe("Page whose template policies to read"),
+        container: z.string().optional().describe("Container relative to jcr:content, e.g. 'root/container'. Without it, every mapping in the template is listed."),
+        includeExample: z.boolean().default(true),
+      },
+    },
+    wrap(async ({ resourceType, page, container, includeExample }: { resourceType: string; page?: string; container?: string; includeExample: boolean }) => {
+      const info = await registry.component(resourceType);
+      if (!info) throw new AemError(`Component not deployed: ${resourceType}`);
+      const out: any = { ...info, fields: await registry.fields(resourceType) };
+      if (page) {
+        const ctx = await policies.pageContext(page);
+        const describe = async (rel: string) => {
+          const pol = await policies.policyFor(ctx, `${rel}/__new__`, info.resourceType);
+          if (!pol) return { container: rel, policy: null };
+          const d: any = { container: rel, policy: pol.path, title: pol.node["jcr:title"], styles: policies.styleGroups(pol.node), settings: policies.settings(pol.node) };
+          if (info.isContainer) d.allowedChildren = await policies.allowedComponents(pol.node);
+          return d;
+        };
+        if (container) out.policy = await describe(container.replace(/^jcr:content\/?/, "").replace(/\/$/, ""));
+        else out.policies = await Promise.all((await policies.mappingsFor(ctx, info.resourceType)).map((m) => describe(m.container)));
+      }
+      if (includeExample) {
+        const q = await target.queryBuilder({ path: "/content", property: "sling:resourceType", "property.value": info.resourceType, "p.limit": "1" });
+        const hit = q.hits?.[0]?.path;
+        out.example = hit ? { path: hit, content: trimJcr(await target.getJson(hit, "infinity")) } : "no existing usage under /content";
+      }
+      return out;
+    })
+  );
+
+  server.registerTool(
+    "aem_list_templates",
+    {
+      title: "List page templates",
+      description: "List editable templates under a /conf root (with status). Use a template path in aem_create_page.",
+      inputSchema: { confRoot: z.string().describe("e.g. /conf/travelguard") },
+    },
+    wrap(async ({ confRoot }: { confRoot: string }) => {
+      const tpl = await target.getJson(`${confRoot}/settings/wcm/templates`, 3);
+      return Object.entries<any>(tpl)
+        .filter(([, n]) => n && typeof n === "object" && n["jcr:content"])
+        .map(([name, n]) => ({ path: `${confRoot}/settings/wcm/templates/${name}`, title: n["jcr:content"]["jcr:title"], status: n["jcr:content"].status }));
+    })
+  );
+
+  server.registerTool(
+    "aem_list_pages",
+    {
+      title: "List child pages",
+      description: "List child pages of a page (one level).",
+      inputSchema: { path: z.string(), instance: instanceArg },
+    },
+    wrap(async ({ path, instance }: { path: string; instance: "target" | "source" }) => {
+      const node = await pick(instance).getJson(path, 2);
+      return Object.entries<any>(node)
+        .filter(([, v]) => v?.["jcr:primaryType"] === "cq:Page")
+        .map(([k, v]) => ({ path: `${path}/${k}`, title: v["jcr:content"]?.["jcr:title"], template: v["jcr:content"]?.["cq:template"] }));
+    })
+  );
+
+  server.registerTool(
+    "aem_get_page",
+    {
+      title: "Read a page's content tree",
+      description: "Read a page's jcr:content tree (authoring metadata removed unless raw). Use 'source' for an old instance.",
+      inputSchema: { path: z.string(), instance: instanceArg, raw: z.boolean().default(false) },
+    },
+    wrap(async ({ path, instance, raw }: { path: string; instance: "target" | "source"; raw: boolean }) => {
+      const p = path.replace(/\.html$/, "").replace(/\/jcr:content.*$/, "");
+      const jc = await pick(instance).getJson(`${p}/jcr:content`, "infinity");
+      return { path: p, resourceTypes: [...resourceTypes(jc)], content: raw ? jc : trimJcr(jc) };
+    })
+  );
+
+  server.registerTool(
+    "aem_map_page",
+    {
+      title: "Map an existing AEM page (migration)",
+      description:
+        "Compact map of an existing page for migration: each component's path, resource type and authored properties, forms kept in full (field names, service config), and Experience Fragments expanded one level. Captures behaviour that visual inspection misses.",
+      inputSchema: { path: z.string(), instance: instanceArg, expandFragments: z.boolean().default(true), task: taskArg.optional() },
+    },
+    wrap(async ({ path, instance, expandFragments, task }: { path: string; instance: "target" | "source"; expandFragments: boolean; task?: string }) => {
+      const map = await mapPage(pick(instance), path, expandFragments);
+      if (task) (map as any).savedTo = builder.saveEvidence(task, `legacy-map-${nodeName(path)}.json`, map);
+      return map;
+    })
+  );
+
+  server.registerTool(
+    "aem_find_assets",
+    {
+      title: "Find existing DAM assets",
+      description: "Search DAM folders for existing assets (path, format, dimensions). Prefer existing brand assets over uploads.",
+      inputSchema: {
+        roots: z.array(z.string()).min(1).describe("e.g. ['/content/dam/travelguard']"),
+        text: z.string().optional().describe("Full-text / file-name search"),
+        mimePrefix: z.string().optional().describe("e.g. 'image/'"),
+        limit: z.number().int().min(1).max(200).default(40),
+      },
+    },
+    wrap(async ({ roots, text, mimePrefix, limit }: { roots: string[]; text?: string; mimePrefix?: string; limit: number }) => {
+      const out: any[] = [];
+      for (const root of roots) {
+        const params: Record<string, string> = {
+          path: root,
+          type: "dam:Asset",
+          "p.limit": String(limit),
+          "p.hits": "selective",
+          "p.properties": "jcr:path jcr:content/metadata/dc:format jcr:content/metadata/tiff:ImageWidth jcr:content/metadata/tiff:ImageLength jcr:content/metadata/dc:title",
+          orderby: "@jcr:content/jcr:lastModified",
+          "orderby.sort": "desc",
+        };
+        if (text) params.fulltext = text;
+        if (mimePrefix) {
+          params["property"] = "jcr:content/metadata/dc:format";
+          params["property.value"] = `${mimePrefix}%`;
+          params["property.operation"] = "like";
+        }
+        const r = await target.queryBuilder(params);
+        for (const h of r.hits ?? [])
+          out.push({
+            path: h["jcr:path"] ?? h.path,
+            format: hitProp(h, "jcr:content/metadata/dc:format"),
+            width: hitProp(h, "jcr:content/metadata/tiff:ImageWidth"),
+            height: hitProp(h, "jcr:content/metadata/tiff:ImageLength"),
+            title: hitProp(h, "jcr:content/metadata/dc:title"),
+          });
+      }
+      return out;
+    })
+  );
+
+  server.registerTool(
+    "aem_query",
+    {
+      title: "QueryBuilder (read-only)",
+      description: "Run a read-only QueryBuilder query.",
+      inputSchema: { params: z.record(z.string(), z.string()), instance: instanceArg },
+    },
+    wrap(async ({ params, instance }: { params: Record<string, string>; instance: "target" | "source" }) => pick(instance).queryBuilder({ "p.limit": "50", ...params }))
+  );
+
+  server.registerTool(
+    "aem_recipes",
+    {
+      title: "Component and brand recipes",
+      description: "Read the team's authoring recipes (AEM_RECIPES_DIR). Without names, lists them with the index. Recipes are knowledge aids; live inventory and policies decide what is supported.",
+      inputSchema: { names: z.array(z.string()).optional().describe("Relative file names, e.g. ['components.md', 'brands/travelguard.md']") },
+    },
+    wrap(async ({ names }: { names?: string[] }) => {
+      if (!cfg.recipesDir) throw new Error("AEM_RECIPES_DIR is not set.");
+      const dir = cfg.recipesDir;
+      const all: string[] = [];
+      const walk = (d: string) => {
+        for (const f of readdirSync(d)) {
+          const p = join(d, f);
+          if (statSync(p).isDirectory()) walk(p);
+          else if (f.endsWith(".md")) all.push(relative(dir, p));
+        }
+      };
+      walk(dir);
+      if (!names?.length) {
+        const index = all.find((f) => /^readme\.md$/i.test(f));
+        return { recipes: all, index: index ? readFileSync(join(dir, index), "utf8") : undefined };
+      }
+      return Object.fromEntries(
+        names.map((n) => {
+          const match = all.find((f) => f === n || f.endsWith(`/${n}`) || f === `${n}.md` || f.endsWith(`/${n}.md`));
+          return [n, match ? readFileSync(join(dir, match), "utf8") : `not found (available: ${all.join(", ")})`];
+        })
+      );
+    })
+  );
+
+  // ------------------------------------------------------------------ writes
+
+  server.registerTool(
+    "aem_create_page",
+    {
+      title: "Create a page from a template",
+      description: "Create a page via WCMCommand so the template's structure and initial content apply. Dry run by default.",
+      inputSchema: { parentPath: z.string(), name: z.string(), title: z.string(), template: z.string(), dryRun: dryRunArg, task: taskArg },
+    },
+    wrap(async ({ parentPath, name, title, template, dryRun, task }: { parentPath: string; name: string; title: string; template: string; dryRun: boolean; task: string }) => {
+      const label = nodeName(name);
+      const pagePath = `${parentPath}/${label}`;
+      target.assertWritable(pagePath);
+      const errors: string[] = [];
+      if (!(await target.exists(parentPath))) errors.push(`Parent not found: ${parentPath}`);
+      if (await target.exists(pagePath)) errors.push(`Page already exists: ${pagePath}`);
+      if (!(await target.exists(template))) errors.push(`Template not found: ${template}`);
+      if (dryRun || errors.length) return { dryRun: true, valid: !errors.length, errors, wouldCreate: pagePath, template };
+      await target.postForm("/bin/wcmcommand", { cmd: "createPage", parentPath, label, title, template });
+      if (!(await target.exists(pagePath))) throw new AemError(`AEM accepted the request but ${pagePath} does not exist (template may not be allowed under this parent).`);
+      const receipt = builder.newReceipt("page", task, pagePath);
+      receipt.nodes = [{ path: pagePath, intended: { title, template }, status: "created" }];
+      receipt.readback.ok = true;
+      const file = builder.saveReceipt(receipt);
+      return { created: pagePath, receipt: { task, id: receipt.id, file }, editorUrl: `${cfg.target.url}/editor.html${pagePath}.html`, next: "Run aem_inventory on the new page." };
+    })
+  );
+
+  const planComponent: z.ZodType<any> = z.lazy(() =>
+    z
+      .object({
+        type: z.string().describe("Short name allowed in the container (e.g. 'title') or full resource type"),
+        name: z.string().optional(),
+        styles: z.array(z.string()).optional().describe("Policy style labels ('Group / Label' or 'Label') or class strings"),
+        fields: z.record(z.string(), z.any()).optional(),
+        children: z.array(planComponent).optional(),
+      })
+      .passthrough()
+  );
+
+  server.registerTool(
+    "aem_build",
+    {
+      title: "Build components from a plan",
+      description:
+        "Validate and (with dryRun:false) write a nested component plan under a container. Checks: page and parent, allowed children (including what an accordion, tabs or carousel allows as items), dialog fields and options, required fields, policy styles for that container, rich-text allowlist, internal links and page pickers, DAM assets, image alt text, unique HTML ids, 300-component limit. A required field the dialog only shows in some states gives a warning; set a required field to null to leave it empty on purpose. The whole plan is written in ONE request, so it is stored completely or not at all; then it is read back and a receipt is saved. Values are stored as the dialog would store them (including textIsRich for rich text). Fields go inline (title, level, text, image, alt, …) or under 'fields'; a field on a child node is addressed as 'image/fileReference'. Aliases: title→jcr:title, image→fileReference, level→type, panelTitle→cq:panelTitle.",
+      inputSchema: {
+        page: z.string(),
+        parent: z.string().describe("Container relative to jcr:content (e.g. 'root/container') or absolute path"),
+        position: z.string().optional().describe("'last' (default), 'first', 'before <name>', 'after <name>'"),
+        template: z.string().optional().describe("Template the plan was written for; refused if the page uses another"),
+        components: z.array(planComponent).min(1),
+        dryRun: dryRunArg,
+        task: taskArg,
+      },
+    },
+    wrap(async (a: any) => builder.build({ page: a.page, parent: a.parent, position: a.position, template: a.template, components: a.components }, { dryRun: a.dryRun, task: a.task }))
+  );
+
+  server.registerTool(
+    "aem_update",
+    {
+      title: "Update existing components",
+      description:
+        "Change fields or styles on existing components. Each change states the value you expect to find; components whose current value differs are skipped (not overwritten). Multifield rows are compared in order. Each component is re-read and written in one request; composite multifields are replaced in that same request; value null or [] removes. One component failing does not stop the others, and the receipt (before/after values, failures) is always saved.",
+      inputSchema: {
+        page: z.string(),
+        changes: z
+          .array(
+            z.object({
+              path: z.string().describe("Absolute component path"),
+              set: z.record(z.string(), z.object({ expected: z.any(), value: z.any() })).optional(),
+              styles: z.object({ expected: z.array(z.string()), value: z.array(z.string()) }).optional(),
+            })
+          )
+          .min(1),
+        dryRun: dryRunArg,
+        task: taskArg,
+      },
+    },
+    wrap(async (a: any) => builder.update(a.page, a.changes, { dryRun: a.dryRun, task: a.task }))
+  );
+
+  server.registerTool(
+    "aem_remove",
+    {
+      title: "Remove what a build created",
+      description: "Delete the nodes a build receipt created. A node that differs from its recorded state (including multifield rows) is kept and reported; each node is compared again immediately before deletion. Not a page rollback.",
+      inputSchema: { task: taskArg, receiptId: z.string(), dryRun: dryRunArg },
+    },
+    wrap(async ({ task, receiptId, dryRun }: { task: string; receiptId: string; dryRun: boolean }) => builder.remove(task, receiptId, dryRun))
+  );
+
+  server.registerTool(
+    "aem_receipts",
+    {
+      title: "List receipts",
+      description: "List build/update receipts saved for a task.",
+      inputSchema: { task: taskArg },
+    },
+    wrap(async ({ task }: { task: string }) => builder.listReceipts(task))
+  );
+
+  server.registerTool(
+    "aem_save_evidence",
+    {
+      title: "Save task evidence",
+      description: "Save JSON or text evidence (render-check output, AEM.compare results, live snapshots, notes) into the task directory next to receipts.",
+      inputSchema: { task: taskArg, name: z.string().describe("File name, e.g. render-check-desktop.json"), data: z.any() },
+    },
+    wrap(async ({ task, name, data }: { task: string; name: string; data: unknown }) => ({ savedTo: builder.saveEvidence(task, name, data) }))
+  );
+
+  server.registerTool(
+    "aem_check_page",
+    {
+      title: "Server-side render check",
+      description: "Fetch the page with wcmmode=disabled and report HTTP status, title and server-side include errors. Not a visual check — use the browser tools for layout, images and overflow.",
+      inputSchema: { path: z.string(), instance: instanceArg },
+    },
+    wrap(async ({ path, instance }: { path: string; instance: "target" | "source" }) => {
+      const c = pick(instance);
+      const p = path.replace(/\.html$/, "");
+      const { status, text } = await c.getText(`${p}.html`, "wcmmode=disabled");
+      const errors = [...text.matchAll(/(Error (?:during include|while processing)[^<]{0,200}|[a-zA-Z.]+(?:Exception|Error):[^<]{0,200})/g)].map((m) => m[1].trim());
+      return { status, title: text.match(/<title>([\s\S]*?)<\/title>/i)?.[1]?.trim(), bytes: text.length, errors: [...new Set(errors)].slice(0, 20), previewUrl: `${c.cfg.url}${p}.html?wcmmode=disabled` };
+    })
+  );
+
+  server.registerTool(
+    "aem_upload_assets",
+    {
+      title: "Upload files to DAM",
+      description: "Upload files from URLs or base64 into a DAM folder (Assets HTTP API). Disabled unless AEM_ALLOW_UPLOADS=true and the user scoped uploads. Check aem_find_assets first. Dry run by default.",
+      inputSchema: {
+        folder: z.string(),
+        items: z.array(z.object({ sourceUrl: z.string().optional(), base64: z.string().optional(), fileName: z.string().optional(), title: z.string().optional() })).min(1).max(50),
+        overwrite: z.boolean().default(false),
+        dryRun: dryRunArg,
+      },
+    },
+    wrap(async ({ folder, items, overwrite, dryRun }: any) => {
+      if (!cfg.allowUploads) throw new AemError("Uploads are disabled (AEM_ALLOW_UPLOADS is not true).");
+      const out: any[] = [];
+      for (const item of items) {
+        try {
+          out.push(await uploadOne(target, folder, item, overwrite, dryRun));
+        } catch (e: any) {
+          out.push({ source: item.sourceUrl ?? item.fileName, error: e.message });
+        }
+      }
+      return { dryRun, results: out };
+    })
+  );
+
+  server.registerTool(
+    "aem_publish",
+    {
+      title: "Activate / deactivate",
+      description: "Replicate a page or asset. Disabled unless AEM_ALLOW_PUBLISH=true; publication must be explicitly in the user's current scope. Dry run by default.",
+      inputSchema: { path: z.string(), action: z.enum(["Activate", "Deactivate"]).default("Activate"), dryRun: dryRunArg },
+    },
+    wrap(async ({ path, action, dryRun }: { path: string; action: "Activate" | "Deactivate"; dryRun: boolean }) => {
+      if (!cfg.allowPublish) throw new AemError("Publishing is disabled (AEM_ALLOW_PUBLISH is not true).");
+      target.assertWritable(path);
+      if (dryRun) return { dryRun: true, would: action, path };
+      await target.postForm("/bin/replicate.json", { cmd: action, path });
+      return { done: action, path };
+    })
+  );
+
+  // ------------------------------------------------------------------ figma (REST)
+
+  server.registerTool(
+    "figma_get_design",
+    {
+      title: "Read a Figma frame (REST)",
+      description:
+        "Read a Figma node through the REST API as a compact tree: instances with variant props, text and typography, auto-layout gaps/padding, fills, strokes, radii, sizes. Without node-id lists pages and top-level frames. Headless complement to the browser figma.js workflow (which also resolves bound variables).",
+      inputSchema: { url: z.string(), nodeId: z.string().optional(), maxDepth: z.number().int().min(1).max(20).default(10), task: taskArg.optional() },
+    },
+    wrap(async ({ url, nodeId, maxDepth, task }: { url: string; nodeId?: string; maxDepth: number; task?: string }) => {
+      const parsed = parseFigmaUrl(url);
+      const id = nodeId ?? parsed.nodeId;
+      if (!id) {
+        const f = await figma.file(parsed.fileKey, 2);
+        return { file: f.name, pages: (f.document?.children ?? []).map((p: any) => ({ id: p.id, name: p.name, frames: (p.children ?? []).map((c: any) => ({ id: c.id, name: c.name, type: c.type })) })) };
+      }
+      const r = await figma.nodes(parsed.fileKey, [id]);
+      const n = r.nodes?.[id];
+      if (!n) throw new Error(`Node ${id} not found`);
+      const out: any = { fileKey: parsed.fileKey, node: simplify(n.document, n.components ?? {}, 0, maxDepth) };
+      if (task) out.savedTo = builder.saveEvidence(task, `figma-${id.replace(/:/g, "-")}.json`, out.node);
+      return out;
+    })
+  );
+
+  server.registerTool(
+    "figma_export_to_dam",
+    {
+      title: "Export Figma layers to DAM",
+      description: "Render Figma nodes and upload them to the DAM. Requires AEM_ALLOW_UPLOADS=true and uploads in scope. Dry run by default.",
+      inputSchema: {
+        url: z.string(),
+        nodes: z.array(z.object({ id: z.string(), fileName: z.string() })).min(1).max(30),
+        folder: z.string(),
+        format: z.enum(["png", "jpg", "svg"]).default("png"),
+        scale: z.number().min(0.5).max(4).default(2),
+        overwrite: z.boolean().default(false),
+        dryRun: dryRunArg,
+      },
+    },
+    wrap(async ({ url, nodes, folder, format, scale, overwrite, dryRun }: any) => {
+      if (!cfg.allowUploads) throw new AemError("Uploads are disabled (AEM_ALLOW_UPLOADS is not true).");
+      const { fileKey } = parseFigmaUrl(url);
+      const urls = await figma.imageUrls(fileKey, nodes.map((n: any) => n.id), format, scale);
+      const out: any[] = [];
+      for (const n of nodes) {
+        if (!urls[n.id]) {
+          out.push({ id: n.id, error: "Figma could not render this node" });
+          continue;
+        }
+        const fileName = n.fileName.toLowerCase().endsWith(`.${format}`) ? n.fileName : `${n.fileName}.${format}`;
+        try {
+          out.push({ id: n.id, ...(await uploadOne(target, folder, { sourceUrl: urls[n.id]!, fileName }, overwrite, dryRun)) });
+        } catch (e: any) {
+          out.push({ id: n.id, error: e.message });
+        }
+      }
+      return { dryRun, results: out };
+    })
+  );
+
+  // ------------------------------------------------------------------ legacy (non-AEM or publish URL)
+
+  server.registerTool(
+    "legacy_fetch_page",
+    {
+      title: "Read an old page by URL",
+      description: "Fetch a page by URL and return meta data plus an ordered outline (headings, rich text, images, links, lists, tables, embeds). For an old AEM page, aem_map_page is more exact; for rendered typography and boxes use the browser live-snapshot tool.",
+      inputSchema: { url: z.string().url(), selector: z.string().optional(), cookie: z.string().optional(), task: taskArg.optional() },
+    },
+    wrap(async ({ url, selector, cookie, task }: { url: string; selector?: string; cookie?: string; task?: string }) => {
+      const res = await fetch(url, { headers: { "User-Agent": "aem-page-builder-mcp/1.0", ...(cookie ? { Cookie: cookie } : {}) } });
+      if (!res.ok) throw new Error(`GET ${url} → HTTP ${res.status}`);
+      const out: any = extractLegacyPage(await res.text(), res.url || url, selector);
+      if (task) out.savedTo = builder.saveEvidence(task, `legacy-outline-${nodeName(new URL(url).pathname)}.json`, out);
+      return out;
+    })
+  );
+}
+
+// ------------------------------------------------------------------ helpers
+
+const MIME: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", pdf: "application/pdf", mp4: "video/mp4" };
+
+async function uploadOne(aem: AemClient, folder: string, item: { sourceUrl?: string; base64?: string; fileName?: string; title?: string }, overwrite: boolean, dryRun: boolean) {
+  if (!folder.startsWith("/content/dam/")) throw new AemError("DAM folder must start with /content/dam/");
+  let fileName = item.fileName ?? (item.sourceUrl ? decodeURIComponent(new URL(item.sourceUrl).pathname.split("/").pop() || "") : "");
+  if (!fileName) throw new AemError("fileName is required when it cannot be taken from the URL");
+  const dot = fileName.lastIndexOf(".");
+  const ext = dot > 0 ? fileName.slice(dot + 1).toLowerCase() : "";
+  fileName = ext ? `${nodeName(fileName.slice(0, dot))}.${ext}` : nodeName(fileName);
+  const damPath = `${folder.replace(/\/$/, "")}/${fileName}`;
+  aem.assertWritable(damPath);
+  const exists = await aem.exists(damPath);
+  if (exists && !overwrite) return { damPath, skipped: "already exists (overwrite=false)" };
+  if (dryRun) return { dryRun: true, wouldUpload: damPath, replace: exists || undefined };
+
+  let data: Uint8Array;
+  let contentType = MIME[ext] ?? "application/octet-stream";
+  if (item.base64) data = new Uint8Array(Buffer.from(item.base64, "base64"));
+  else if (item.sourceUrl) {
+    const res = await fetch(item.sourceUrl);
+    if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
+    data = new Uint8Array(await res.arrayBuffer());
+    const ct = res.headers.get("content-type");
+    if (ct && !MIME[ext]) contentType = ct.split(";")[0];
+  } else throw new AemError("Each item needs sourceUrl or base64");
+
+  // create missing folders
+  let cur = "/content/dam";
+  for (const p of folder.replace(/^\/content\/dam\/?/, "").split("/").filter(Boolean)) {
+    cur += `/${p}`;
+    if (!(await aem.exists(cur))) await aem.postJson(`/api/assets${cur.slice(12)}`, { class: "assetFolder", properties: { title: p } });
+  }
+  const apiPath = `/api/assets${damPath.slice(12)}`;
+  if (exists) await aem.putBinary(apiPath, data, contentType);
+  else await aem.postBinary(apiPath, data, contentType);
+  if (item.title) await aem.postForm(`${damPath}/jcr:content/metadata`, { "dc:title": item.title }).catch(() => undefined);
+  return { damPath, bytes: data.length, replaced: exists || undefined };
+}
