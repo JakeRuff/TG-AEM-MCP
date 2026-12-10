@@ -216,7 +216,7 @@ export class PlanCompiler {
       parentIsPanel = await this.isPanelContainer(parentRt);
       const pol = await this.policies.policyFor(ctx, parentRel, parentRt);
       if (pol) allowed = (await this.policies.allowedComponents(pol.node)).resourceTypes;
-      else warnings.push(ctx.editable ? `No policy found for ${parentRel}; allowed components could not be checked.` : `Static template (${ctx.template}); allowed components come from the design and were not checked.`);
+      else warnings.push(ctx.editable ? `No policy mapping found for ${parentRel} (none exists, or the AEM account cannot read the template's policies); allowed components could not be checked.` : `Static template (${ctx.template}); allowed components come from the design and were not checked.`);
       if (parentIsPanel && allowed && !allowed.length) allowed = null;
     }
 
