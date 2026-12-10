@@ -77,11 +77,53 @@ export class PolicyResolver {
           throw e;
         }
       };
-      p = Promise.all([read("structure"), read("policies")]).then(([structure, policies]) => ({ structure, policies }));
+      p = Promise.all([read("structure"), this.readMappings(template)]).then(([structure, policies]) => ({ structure, policies }));
       this.templates.set(template, p);
       p.catch(() => this.templates.delete(template));
     }
     return p;
+  }
+
+  /**
+   * The template's policy mappings as a tree of { cq:policy } nodes.
+   *
+   * They are read with a JCR query, not the JSON servlet: on AEM 6.5 the JSON rendering of a
+   * mapping node (wcm/core/components/policies/mapping) shows the referenced policy's properties
+   * in place of its cq:policy, so the mapping itself is not visible that way.
+   */
+  private async readMappings(template: string): Promise<any | null> {
+    const base = `${template}/policies/jcr:content`;
+    let hits: any[] | undefined;
+    try {
+      const r = await this.aem.queryBuilder({
+        path: base,
+        property: "cq:policy",
+        "property.operation": "exists",
+        "p.limit": "-1",
+        "p.hits": "selective",
+        "p.properties": "jcr:path cq:policy",
+      });
+      hits = r.hits;
+    } catch {
+      hits = undefined; // QueryBuilder unavailable: fall back to the JSON servlet below
+    }
+    if (hits && hits.length) {
+      const tree: any = {};
+      for (const h of hits) {
+        const path = String(h["jcr:path"] ?? h.path ?? "");
+        if (path !== base && !path.startsWith(`${base}/`)) continue;
+        let n = tree;
+        for (const seg of path.slice(base.length).split("/").filter(Boolean)) n = n[seg] ??= {};
+        n["cq:policy"] = h["cq:policy"];
+      }
+      return tree;
+    }
+    try {
+      return await this.aem.getJson(base, "infinity");
+    } catch (e: any) {
+      if (e.status === 404) return null;
+      throw e;
+    }
   }
 
   private policyNode(confRoot: string, rel: string): Promise<{ path: string; node: any } | null> {

@@ -134,6 +134,18 @@ test("required fields: unconditional ones block, null leaves one empty on purpos
   assert.match(ack.warnings.join("\n"), /heading left empty on purpose/);
 });
 
+test("policy mappings are found although AEM's JSON shows the policy in their place", async () => {
+  // like the real author: the mapping node's JSON carries the policy's title, not cq:policy
+  const auth = { Authorization: "Basic " + Buffer.from("agent:pw").toString("base64") };
+  const res = await fetch(`${aem.url}/conf/wknd/settings/wcm/templates/article-page-template/policies/jcr:content/root/container/container.0.json`, { headers: auth });
+  const json = await res.json();
+  assert.equal(json["cq:policy"], undefined);
+  assert.ok(json["jcr:title"]);
+  const inv = await call("aem_inventory", { page: PAGE, includeFields: false });
+  const main = inv.containers.find((c) => c.rel === "root/container/container");
+  assert.ok(inv.allowedSets[main.allowedSet].includes("wknd/components/text"), JSON.stringify(main));
+});
+
 test("styles come from the policy of the container the component goes into", async () => {
   // The article template maps Text to "Kitchen Sink" in the main container, and to a policy that
   // no longer exists one level up.

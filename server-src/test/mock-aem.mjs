@@ -98,7 +98,12 @@ const isNode = (v) => v && typeof v === "object" && !Array.isArray(v);
  * @param maxResults  Sling GET servlet "json.maximumresults" (AEM default 200): deeper reads that
  *                    touch more nodes answer 300 with the depths that are allowed
  */
-export function startMockAem({ user = "agent", password = "pw", repo = initialRepo(), maxResults = 200 } = {}) {
+/**
+ * @param mappingServlet  AEM renders policy mapping nodes (wcm/core/components/policies/mapping)
+ *                    as JSON with the referenced policy's properties in place of cq:policy, as seen on
+ *                    a real 6.5 author. JCR queries still see the raw cq:policy property.
+ */
+export function startMockAem({ user = "agent", password = "pw", repo = initialRepo(), maxResults = 200, mappingServlet = true } = {}) {
   const token = "csrf-" + Math.random().toString(36).slice(2);
   const log = [];
   let clock = 0;
@@ -134,7 +139,17 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
     return n;
   };
   const clone = (v) => JSON.parse(JSON.stringify(v));
-  const props = (n) => Object.fromEntries(Object.entries(n).filter(([, v]) => !isNode(v)));
+  const rawProps = (n) => Object.fromEntries(Object.entries(n).filter(([, v]) => !isNode(v)));
+  const isMapping = (n) => /^wcm\/core\/components\/policies\/mappings?$/.test(String(n["sling:resourceType"] ?? ""));
+  let renderPath = "";
+  const props = (n) => {
+    if (!mappingServlet || !isMapping(n) || typeof n["cq:policy"] !== "string") return rawProps(n);
+    const conf = renderPath.match(/^\/conf\/[^/]+/)?.[0];
+    const policy = conf && (getRaw(`${conf}/settings/wcm/policies/${n["cq:policy"]}`) ?? getRaw(`/conf/global/settings/wcm/policies/${n["cq:policy"]}`));
+    if (!policy) return rawProps(n);
+    const { "cq:policy": _p, ...rest } = rawProps(n);
+    return { ...rest, ...rawProps(policy) };
+  };
   /**
    * Mirrors org.apache.sling.servlets.get ResourceTraversor: breadth-first, counts every child,
    * and stops with the deepest fully-served level once the count passes maxResults. Depth 1 is
@@ -213,6 +228,7 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
           depth = sel === "infinity" ? 99 : Number(sel);
           if (!n || Number.isNaN(depth)) return send(404, "not found", "text/html");
         }
+        renderPath = depth === 0 && getRaw(p) ? p : p.slice(0, p.lastIndexOf("."));
         const t = traverse(n, depth === 99 ? -1 : depth);
         if (t.json) return send(200, t.json);
         const base = path.replace(/\.(infinity|-?\d+)\.json$/, "").replace(/\.json$/, "");
@@ -333,7 +349,8 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
     const hits = [];
     const walk = (n, p) => {
       if (type && n["jcr:primaryType"] === type || !type) {
-        if (!prop || String(getProp(n, prop)) === val) {
+        const exists = params.get("property.operation") === "exists";
+        if (!prop || (exists ? getProp(n, prop) !== undefined && !isNode(getProp(n, prop)) : String(getProp(n, prop)) === val)) {
           if (p !== root || !type) {
             const h = { path: p, "jcr:path": p };
             for (const s of selected) {

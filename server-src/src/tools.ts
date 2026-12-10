@@ -141,7 +141,7 @@ export function registerTools(server: McpServer, cfg: Config) {
             const pol = await policies.policyFor(ctx, r, rt);
             const allowed = pol ? await policies.allowedComponents(pol.node) : null;
             const entry: any = { rel: r, resourceType: rt, children: Object.keys(v).filter((x) => v[x] && typeof v[x] === "object" && !Array.isArray(v[x])), policy: pol?.path ?? null };
-            if (!allowed) entry.allowed = ctx.editable ? "unknown (the template maps no policy here)" : "unknown (static template)";
+            if (!allowed) entry.allowed = ctx.editable ? "unknown (no policy mapping found here: none exists, or the AEM account cannot read the template's policies)" : "unknown (static template)";
             else {
               const sigKey = allowed.resourceTypes.join("|");
               if (!setKeys.has(sigKey)) {
