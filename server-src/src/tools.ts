@@ -56,7 +56,7 @@ function hitProp(hit: any, rel: string): unknown {
   return rel.split("/").reduce((n: any, k) => (n && typeof n === "object" ? n[k] : undefined), hit);
 }
 
-export function registerTools(server: McpServer, cfg: Config) {
+export function registerTools(server: McpServer, cfg: Config, tlsStatus = "default") {
   const target = new AemClient(cfg.target, { allowedRoots: cfg.allowedRoots }, "target");
   const source = cfg.source ? new AemClient(cfg.source, undefined, "source") : undefined;
   const registry = new ComponentRegistry(target);
@@ -94,6 +94,7 @@ export function registerTools(server: McpServer, cfg: Config) {
         target: await check(target),
         source: await check(source),
         figma: cfg.figmaToken ? "REST token set" : "no FIGMA_TOKEN (use the browser Figma workflow)",
+        certificates: tlsStatus,
         writableRoots: cfg.allowedRoots.length ? cfg.allowedRoots : "NONE — writes disabled until AEM_ALLOWED_ROOTS is set",
         uploads: cfg.allowUploads,
         publish: cfg.allowPublish,
