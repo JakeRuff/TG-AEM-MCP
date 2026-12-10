@@ -1,3 +1,4 @@
+import { connectionError } from "./aem.js";
 /** Figma REST API helpers + a compact node simplifier so agents get structure, not noise. */
 
 const API = "https://api.figma.com/v1";
@@ -18,7 +19,12 @@ export class FigmaClient {
 
   private async get(path: string): Promise<any> {
     if (!this.token) throw new Error("FIGMA_TOKEN is not set; add a Figma personal access token to the server's env.");
-    const res = await fetch(API + path, { headers: { "X-Figma-Token": this.token } });
+    let res: Response;
+    try {
+      res = await fetch(API + path, { headers: { "X-Figma-Token": this.token } });
+    } catch (e: any) {
+      throw new Error(`Cannot reach the Figma API: ${connectionError(e)}`);
+    }
     const text = await res.text();
     if (!res.ok) throw new Error(`Figma API ${path} failed (HTTP ${res.status}): ${text.slice(0, 300)}`);
     return JSON.parse(text);

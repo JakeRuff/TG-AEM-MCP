@@ -1,6 +1,6 @@
 {
   "name": "aem65-page-builder-mcp",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "MCP server for building and migrating AEM 6.5 (non-LTS) pages from Figma or legacy pages",
   "main": "dist/index.js",
   "scripts": {

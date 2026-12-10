@@ -1,5 +1,12 @@
 import type { AemInstanceConfig } from "./config.js";
 
+/** A readable reason for a failed connection, with a hint when a certificate is the cause. */
+export function connectionError(e: any): string {
+  const cause = e?.cause?.code ?? e?.cause?.message ?? e?.message ?? String(e);
+  const cert = /CERT|certificate|unable to verify/i.test(String(cause) + " " + (e?.cause?.message ?? ""));
+  return cert ? `${cause} (the certificate is not trusted: on a network that inspects HTTPS, the company root certificate must be in the system store or in NODE_EXTRA_CA_CERTS; see "certificates" in aem_info)` : String(cause);
+}
+
 export class AemError extends Error {
   constructor(message: string, public status?: number, public body?: string) {
     super(message);
@@ -54,7 +61,7 @@ export class AemClient {
     try {
       res = await fetch(this.url(path, query), { ...init, headers, redirect: "manual" });
     } catch (e: any) {
-      throw new AemError(`Cannot reach AEM ${this.label} at ${this.cfg.url}: ${e?.cause?.message ?? e.message}`);
+      throw new AemError(`Cannot reach AEM ${this.label} at ${this.cfg.url}: ${connectionError(e)}`);
     }
     if (res.status >= 300 && res.status < 400 && res.status !== 300) {
       throw new AemError(`AEM ${this.label} redirected ${init.method ?? "GET"} ${path} (HTTP ${res.status}) — usually an expired session.`, res.status);
