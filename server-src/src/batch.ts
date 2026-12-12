@@ -38,6 +38,7 @@ export class Batch {
 
   async resume(jobId: string, dryRun: boolean) {
     const folder = join(this.dir, jobId);
+    if (!existsSync(join(folder, "job.json"))) throw new Error(`Job ${jobId} not found. Preview the plans again to start a new job.`);
     const job: Job = JSON.parse(readFileSync(join(folder, "job.json"), "utf8"));
     if (job.target !== this.client.cfg.url) throw new Error("Job belongs to a different AEM instance.");
     const pages = [];

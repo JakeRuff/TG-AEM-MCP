@@ -63,7 +63,7 @@ export function sameValue(a: unknown, b: unknown): boolean {
 /** Deep equality ignoring authoring metadata. */
 export function sameTree(a: any, b: any): string[] {
   const diffs: string[] = [];
-  const childNames = (node: any) => Object.keys(node).filter(k => isNode(node[k]));
+  const childNames = (node: any) => Object.keys(node ?? {}).filter(k => isNode(node[k]));
   const walk = (x: any, y: any, p: string) => {
     if (JSON.stringify(childNames(x)) !== JSON.stringify(childNames(y))) diffs.push(`${p}: child names or order changed`);
     const keys = new Set([...Object.keys(x ?? {}), ...Object.keys(y ?? {})].filter((k) => !META.test(k)));

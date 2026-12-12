@@ -76,7 +76,8 @@ export class Sites {
       mappings.template = template;
     }
     const { url, user, cookie, token } = this.client.cfg;
-    const author = cookie || token ? hash([cookie, token]) : user;
+    // Key by who is signed in, so a renewed session cookie or token keeps the learned patterns.
+    const author = cookie || token ? await this.client.userId() ?? hash([cookie, token]) : user;
     const profileId = hash([url, author, siteRoot, ctx.template, mappings]);
     return { ctx, profileId, policies: Object.keys(mappings).filter(k => k !== "template") };
   }

@@ -201,7 +201,9 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
       res.end(typeof body === "string" ? body : JSON.stringify(body));
     };
     const auth = req.headers.authorization;
-    if (auth !== "Basic " + Buffer.from(`${user}:${password}`).toString("base64")) return send(401, "unauthorized", "text/plain");
+    // Any login-token cookie is a session of the same user, as after signing in again.
+    const session = /(?:^|;\s*)login-token=\S+/.test(req.headers.cookie ?? "");
+    if (!session && auth !== "Basic " + Buffer.from(`${user}:${password}`).toString("base64")) return send(401, "unauthorized", "text/plain");
 
     const chunks = [];
     for await (const c of req) chunks.push(c);
@@ -214,6 +216,7 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
     }
     if (req.method === "GET") {
       if (path === "/libs/granite/csrf/token.json") return send(200, { token });
+      if (path === "/libs/granite/security/currentuser.json") return send(200, { authorizableId: user, home: "/home/users/a/" + user });
       if (path === "/bin/querybuilder.json") return send(200, query(url.searchParams));
       if (path.startsWith("/mnt/override")) return send(404, "nope", "text/html");
       if (path.endsWith(".html")) {

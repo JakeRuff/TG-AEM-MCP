@@ -1,6 +1,6 @@
 {
   "name": "aem65-page-builder-mcp",
-  "version": "0.6.0-rc.1",
+  "version": "0.6.0-rc.2",
   "description": "MCP server for building and migrating AEM 6.5 (non-LTS) pages from Figma or legacy pages",
   "main": "dist/index.js",
   "scripts": {
@@ -14,7 +14,6 @@
   "license": "UNLICENSED",
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@types/pngjs": "^6.0.5",
     "cheerio": "^1.2.0",
     "pngjs": "^7.0.0",
     "puppeteer-core": "^24.43.1",
@@ -22,6 +21,7 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.11",
+    "@types/pngjs": "^6.0.5",
     "esbuild": "^0.28.2",
     "typescript": "^7.0.2"
   },

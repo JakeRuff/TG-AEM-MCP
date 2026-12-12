@@ -17,13 +17,13 @@ const TASK = "regression";
 const DIST = process.env.AEM_MCP_SERVER ?? new URL("../dist/index.js", import.meta.url).pathname;
 const kids = (n) => Object.keys(n ?? {}).filter((k) => n[k] && typeof n[k] === "object" && !Array.isArray(n[k]));
 
-async function connect() {
+async function connect(env = {}) {
   const c = new Client({ name: "test", version: "1" });
   await c.connect(
     new StdioClientTransport({
       command: process.execPath,
       args: [DIST],
-      env: { ...process.env, AEM_URL: aem.url, AEM_USER: "agent", AEM_PASSWORD: "pw", AEM_ALLOWED_ROOTS: "/content/wknd,/content/dam/wknd-shared", AEM_TASK_DIR: mkdtempSync(join(tmpdir(), "aem-mcp-")) },
+      env: { ...process.env, AEM_URL: aem.url, AEM_USER: "agent", AEM_PASSWORD: "pw", AEM_ALLOWED_ROOTS: "/content/wknd,/content/dam/wknd-shared", AEM_TASK_DIR: mkdtempSync(join(tmpdir(), "aem-mcp-")), ...env },
       stderr: "ignore",
     })
   );
@@ -299,4 +299,31 @@ test("WKND article patterns stay separate from landing templates under one root"
   const landing = await call("aem_find_similar", { ...scope, page: LANDING, query: "container" });
   assert.notEqual(landing.profileId, article.profileId);
   assert.deepEqual(landing.matches, []);
+});
+
+test("learned patterns survive a renewed session cookie", async () => {
+  const scope = { siteRoot: "/content/wknd", page: PAGE };
+  const AEM_TASK_DIR = mkdtempSync(join(tmpdir(), "aem-mcp-"));
+  const session = (token) => connect({ AEM_TASK_DIR, AEM_USER: "", AEM_PASSWORD: "", AEM_COOKIE: `login-token=${token}` });
+  const first = await session("one");
+  const learned = await callOn(first, "aem_learn_patterns", scope);
+  await first.close();
+  assert.ok(learned.learned > 0, JSON.stringify(learned));
+  const second = await session("two");
+  const found = await callOn(second, "aem_find_similar", { ...scope, query: "container" });
+  await second.close();
+  assert.equal(found.profileId, learned.profileId);
+  assert.ok(found.matches.length > 0);
+});
+
+test("dot segments never reach AEM, and a missing capture or job says what to do", async () => {
+  const mark = aem.log.length;
+  for (const tool of ["aem_rendered_section", "aem_check_page"]) {
+    const r = await call(tool, { path: "/content/../system/console/configMgr" });
+    assert.match(r.error, /'\.' or '\.\.' segments/);
+  }
+  assert.equal(aem.log.length, mark);
+  const id = "00000000-0000-4000-8000-000000000000";
+  assert.match((await call("aem_compare_visual", { reference: id, actual: id })).error, /not found\. Capture again/);
+  assert.match((await call("aem_build_pages", { jobId: id })).error, /not found\. Preview the plans again/);
 });

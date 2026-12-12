@@ -25,6 +25,9 @@ const BODY_PATH_SERVLETS = new Set(["/bin/wcmcommand", "/bin/replicate.json"]);
 /** Upper bound on requests for one tree read, so a huge subtree fails loudly instead of hammering author. */
 const MAX_TREE_REQUESTS = 1500;
 
+const READ_TIMEOUT_MS = 30_000;
+const WRITE_TIMEOUT_MS = 120_000;
+
 type Read = { json: any } | { allowed: number };
 
 /**
@@ -34,6 +37,7 @@ type Read = { json: any } | { allowed: number };
  */
 export class AemClient {
   private csrf?: { token: string; fetchedAt: number };
+  private user?: Promise<string | undefined>;
 
   constructor(public readonly cfg: AemInstanceConfig, private guard?: WriteGuard, public readonly label = "target") {}
 
@@ -48,6 +52,8 @@ export class AemClient {
   }
 
   url(path: string, query?: string): string {
+    // fetch() would resolve dot segments, so "/content/../system/console" must never reach it.
+    if (path.split("/").some((seg) => seg === "." || seg === "..")) throw new AemError(`Path may not contain '.' or '..' segments: ${path}`);
     const encoded = path
       .split("/")
       .map((seg) => encodeURIComponent(seg).replace(/%3A/gi, ":").replace(/%40/g, "@"))
@@ -57,13 +63,16 @@ export class AemClient {
 
   async request(path: string, init: RequestInit = {}, query?: string): Promise<Response> {
     const headers = { "Cache-Control": "no-cache", ...this.authHeaders(), ...(init.headers as Record<string, string> | undefined) };
-    const read = (init.method ?? "GET") === "GET";
+    const method = init.method ?? "GET";
+    const read = method === "GET";
+    // Writes get longer: a slow author still finishes them, and a timed-out write has an unknown outcome.
+    const timeout = read ? READ_TIMEOUT_MS : WRITE_TIMEOUT_MS;
     let res: Response;
     for (let attempt = 0; ; attempt++) {
       const retry = read && attempt < 2 && !init.signal?.aborted;
       let delay = 200 * 2 ** attempt;
       try {
-        res = await fetch(this.url(path, query), { ...init, headers, redirect: "manual", signal: init.signal ?? AbortSignal.timeout(30000) });
+        res = await fetch(this.url(path, query), { ...init, headers, redirect: "manual", signal: init.signal ?? AbortSignal.timeout(timeout) });
         if (!retry || ![429, 502, 503, 504].includes(res.status)) break;
         const header = res.headers.get("retry-after");
         if (header) {
@@ -73,6 +82,10 @@ export class AemClient {
         }
         await res.body?.cancel();
       } catch (e: any) {
+        if (e?.name === "TimeoutError") {
+          throw new AemError(`AEM ${this.label} did not answer ${method} ${path} within ${timeout / 1000}s.` +
+            (read ? "" : " The write may still have been applied. Inspect the content before retrying."));
+        }
         if (!retry || !["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "UND_ERR_SOCKET"].includes(e.cause?.code)) {
           throw new AemError(`Cannot reach AEM ${this.label} at ${this.cfg.url}: ${connectionError(e)}`);
         }
@@ -160,6 +173,19 @@ export class AemClient {
     const res = await this.request(`${path}.json`, { method: "GET" });
     await res.arrayBuffer();
     return res.ok;
+  }
+
+  /** The signed-in user's ID, read once. Undefined when AEM does not report it. */
+  userId(): Promise<string | undefined> {
+    return (this.user ??= (async () => {
+      try {
+        const res = await this.request("/libs/granite/security/currentuser.json");
+        const id = res.ok ? ((await res.json()) as { authorizableId?: unknown }).authorizableId : undefined;
+        return typeof id === "string" && id ? id : undefined;
+      } catch {
+        return undefined;
+      }
+    })());
   }
 
   async queryBuilder(params: Record<string, string>): Promise<any> {

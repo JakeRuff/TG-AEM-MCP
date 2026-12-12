@@ -22,7 +22,9 @@ export class Visual {
   }
 
   read(id: string) {
-    const data = readFileSync(join(this.directory, captureId.parse(id) + ".png"));
+    const file = join(this.directory, captureId.parse(id) + ".png");
+    if (!existsSync(file)) throw Object.assign(new Error(`Capture ${id} not found. Capture again with aem_render or figma_preview.`), { code: "ENOENT" });
+    const data = readFileSync(file);
     if (data.readUInt32BE(16) * data.readUInt32BE(20) > 16_000_000) throw new Error("Choose a smaller section.");
     return PNG.sync.read(data);
   }
