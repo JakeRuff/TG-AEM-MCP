@@ -11,10 +11,10 @@ import { registerPrompts } from "./prompts.js";
 
 const cfg = loadConfig();
 const server = new McpServer(
-  { name: "aem65-page-builder", version: "0.2.4" },
+  { name: "aem65-page-builder", version: "0.2.5" },
   {
     instructions:
-      "Build or migrate AEM 6.5 pages as native content. For chunked results follow aem_read_result until nextOffset is null before planning or retrying. Start with aem_info, then aem_inventory on the target page. All write tools default to dryRun:true; write only after a clean dry run and only within the user's current scope. For explicitly requested direct node or policy edits inspect aem_get_node and preview aem_edit_node first. Use the build_page_from_figma and migrate_page prompts for the full workflow.",
+      "Build or migrate AEM 6.5 pages as native content. For chunked results follow aem_read_result until nextOffset is null before planning or retrying. Use only tools relevant to the task. Combine native browser, Figma and project tools with MCP. For page work inspect reference screenshots and same-site examples before planning. Use figma_preview, aem_get_component with exampleRoot, and aem_rendered_section as needed. Verify changes in a browser and iterate within scope. All write tools default to dryRun:true; write only after a clean dry run and only within the user's current scope. For explicitly requested direct node or policy edits inspect aem_get_node and preview aem_edit_node first. Use the build_page_from_figma and migrate_page prompts for the full workflow.",
   }
 );
 registerTools(server, cfg, tlsStatus);

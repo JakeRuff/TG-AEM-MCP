@@ -216,6 +216,7 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
         const p = path.replace(/\.html$/, "");
         const n = get(p);
         if (!n) return send(404, "<html><title>404</title></html>", "text/html");
+        if (n.testHtml) return send(200, n.testHtml, "text/html");
         return send(200, `<html><head><title>${n["jcr:content"]?.["jcr:title"] ?? ""}</title></head><body>${JSON.stringify(n).length}</body></html>`, "text/html");
       }
       if (path === faults.failedPath) {

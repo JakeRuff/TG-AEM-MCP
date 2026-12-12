@@ -44,6 +44,12 @@ Differences from `aem.js` worth knowing:
 
 There is no transaction across components in an update, and a small window remains between the last re-read and the POST.
 
+## Working from a reference in 0.2.5
+
+- Use `figma_preview` with a Figma frame URL and `FIGMA_TOKEN` to see the rendered PNG alongside the structure from `figma_get_design`. For large designs, use a section’s `nodeId` or a lower `scale`.
+- Give `aem_get_component` an `exampleRoot` such as `/content/site/en/reference` and `exampleLimit` from 1 to 5. The default returns one example from /content. Multiple examples include the original `example` and an `examples` array.
+- Use `aem_rendered_section` with a page path, CSS selector and zero-based index to compare the markup of a working section and your target. It returns server HTML with scripts, styles, templates and input values removed. Use browser tools for computed styles, screenshots and client-side interactions.
+
 ## Large responses in 0.2.4
 
 Responses over 90,000 characters return a JSON envelope. Append each `chunk` in order, calling `aem_read_result` with the same `resultId` and the returned `nextOffset` as `offset` until it is null. Parse the combined text once. The server retains the last four large results in memory for the session. If a write result expires, inspect its receipt and the current page before retrying.
@@ -126,7 +132,7 @@ This folder is the server's source. The plugin runs a single bundled file, built
 
 ```sh
 npm install
-npm test                 # 39 tests
+npm test                 # 42 tests
 npm run bundle           # writes ../plugins/aem-page-builder/server/aem-server.mjs
 AEM_MCP_SERVER=../plugins/aem-page-builder/server/aem-server.mjs npm test   # same tests against the bundle
 ```
@@ -138,7 +144,7 @@ Commit the bundle and raise `version` in `plugins/aem-page-builder/.claude-plugi
 ```sh
 npm install
 npm run build
-npm test                              # 39 tests: MCP client → server → mock AEM with real dialogs and policies
+npm test                              # 42 tests: MCP client → server → mock AEM with real dialogs and policies
 node test/probes.mjs dist/index.js    # the 15 review probes against this build
 ```
 

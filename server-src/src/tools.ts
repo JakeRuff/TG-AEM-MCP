@@ -1,3 +1,4 @@
+import { load } from "cheerio";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { readdirSync, readFileSync, statSync } from "node:fs";
@@ -260,15 +261,17 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "Component details",
       description:
-        "Full dialog schema for one component (labels, options, multifield subfields, tabs, conditional and policy-driven fields), its super-type chain, and one real usage from existing content. With a page: the policy, styles and settings that apply in the given container, plus every other container where the template maps a different policy for it.",
+        "Full dialog schema for one component (labels, options, multifield subfields, tabs, conditional and policy-driven fields), its super-type chain, and real usages. Set exampleRoot to the relevant brand or reference page and exampleLimit for several variants. With a page: the policy, styles and settings that apply in the given container, plus every other container where the template maps a different policy for it.",
       inputSchema: {
         resourceType: z.string(),
         page: z.string().optional().describe("Page whose template policies to read"),
         container: z.string().optional().describe("Container relative to jcr:content, e.g. 'root/container'. Without it, every mapping in the template is listed."),
         includeExample: z.boolean().default(true),
+        exampleRoot: z.string().regex(/^\/content(?:\/[^/]+)*$/).default("/content"),
+        exampleLimit: z.number().int().min(1).max(5).default(1),
       },
     },
-    wrap(async ({ resourceType, page, container, includeExample }: { resourceType: string; page?: string; container?: string; includeExample: boolean }) => {
+    wrap(async ({ resourceType, page, container, includeExample, exampleRoot, exampleLimit }: { resourceType: string; page?: string; container?: string; includeExample: boolean; exampleRoot: string; exampleLimit: number }) => {
       const info = await registry.component(resourceType);
       if (!info) throw new AemError(`Component not deployed: ${resourceType}`);
       const out: any = { ...info, fields: await registry.fields(resourceType) };
@@ -285,9 +288,26 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         else out.policies = await Promise.all((await policies.mappingsFor(ctx, info.resourceType)).map((m) => describe(m.container)));
       }
       if (includeExample) {
-        const q = await target.queryBuilder({ path: "/content", property: "sling:resourceType", "property.value": info.resourceType, "p.limit": "1" });
-        const hit = q.hits?.[0]?.path;
-        out.example = hit ? { path: hit, content: trimJcr(await target.getJson(hit, "infinity")) } : "no existing usage under /content";
+        try {
+          const q = await target.queryBuilder({
+            path: exampleRoot, property: "sling:resourceType", "property.value": info.resourceType, "p.limit": String(exampleLimit),
+          });
+          const examples = [];
+          for (const hit of q.hits ?? []) {
+            const path = hit.path ?? hit["jcr:path"];
+            if (!path) continue;
+            try {
+              const content = trimJcr(await target.getJson(path, "infinity"));
+              examples.push({ path, content });
+            } catch (error) {
+              examples.push({ path, error: String(error) });
+            }
+          }
+          out.example = examples[0] ?? `no existing usage under ${exampleRoot}`;
+          if (exampleLimit > 1) out.examples = examples;
+        } catch (error) {
+          out.example = { error: String(error) };
+        }
       }
       return out;
     })
@@ -552,6 +572,30 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   );
 
   server.registerTool(
+    "aem_rendered_section",
+    {
+      title: "Inspect the HTML AEM serves for a section",
+      description: "Read a reference or target page with author chrome disabled. Select a section by CSS selector to see actual wrapper classes, headings, links and image sources. HTML only. Check computed layout and JS in a browser.",
+      inputSchema: {
+        path: z.string().startsWith("/content/"), instance: instanceArg,
+        selector: z.string().min(1).default("body"), index: z.number().int().nonnegative().default(0),
+      },
+    },
+    wrap(async ({ path, instance, selector, index }: { path: string; instance: "target" | "source"; selector: string; index: number }) => {
+      const client = pick(instance);
+      const page = path.replace(/\.html$/, "") + ".html";
+      const { status, text } = await client.getText(page, "wcmmode=disabled");
+      if (status !== 200) throw new AemError(`Page returned HTTP ${status}`);
+      const $ = load(text);
+      $("script,style,noscript,template").remove();
+      $("input").removeAttr("value");
+      const matches = $(selector);
+      if (index >= matches.length) throw new AemError(`Found ${matches.length} matches for ${selector}. Choose a matching selector and zero-based index.`);
+      return { previewUrl: client.url(page, "wcmmode=disabled"), selector, index, matches: matches.length, html: $.html(matches.eq(index)) };
+    })
+  );
+
+  server.registerTool(
     "aem_check_page",
     {
       title: "Server-side render check",
@@ -610,6 +654,30 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   );
 
   // ------------------------------------------------------------------ figma (REST)
+
+  server.registerTool(
+    "figma_preview",
+    {
+      title: "View the rendered Figma frame or section",
+      description: "Return a PNG directly to the agent for visual comparison. Use a section node ID for large designs. Requires FIGMA_TOKEN.",
+      inputSchema: { url: z.string(), nodeId: z.string().optional(), scale: z.number().min(0.1).max(2).default(1) },
+    },
+    async ({ url, nodeId, scale }) => {
+      try {
+        const parsed = parseFigmaUrl(url);
+        const id = nodeId ?? parsed.nodeId;
+        if (!id) throw new Error("Choose a frame or section with nodeId or a node-id URL.");
+        const images = await figma.imageUrls(parsed.fileKey, [id], "png", scale);
+        if (!images[id]) throw new Error(`Figma could not render ${id}. Choose a visible section.`);
+        const { data } = await figma.download(images[id]);
+        if (data.length > 4_000_000) throw new Error("Preview exceeds 4 MB. Choose a smaller section or lower scale.");
+        if (!Buffer.from(data.subarray(0, 8)).equals(Buffer.from("89504e470d0a1a0a", "hex"))) throw new Error("Figma returned an invalid PNG.");
+        return { content: [{ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") }] };
+      } catch (error) {
+        return fail(error);
+      }
+    }
+  );
 
   server.registerTool(
     "figma_get_design",

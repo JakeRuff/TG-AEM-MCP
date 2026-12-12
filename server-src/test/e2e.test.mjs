@@ -26,9 +26,10 @@ before(async () => {
   await client.connect(
     new StdioClientTransport({
       command: process.execPath,
-      args: [process.env.AEM_MCP_SERVER ?? new URL("../dist/index.js", import.meta.url).pathname],
+      args: ["--import", new URL("./mock-figma.mjs", import.meta.url).href, process.env.AEM_MCP_SERVER ?? new URL("../dist/index.js", import.meta.url).pathname],
       env: {
         ...process.env,
+        FIGMA_TOKEN: "fixture",
         AEM_URL: aem.url,
         AEM_USER: "agent",
         AEM_PASSWORD: "pw",
@@ -346,4 +347,39 @@ test("direct edits refuse unsafe fields, changed values and paths outside the co
   const applied = await call("aem_edit_node", { ...args, previewId: fresh.previewId, dryRun: false });
   assert.equal(applied.readback.ok, true);
   assert.equal(aem.get(path)["dc:title"], "New title");
+});
+
+test("figma_preview returns a native MCP image for the URL's frame", async () => {
+  const result = await client.callTool({ name: "figma_preview", arguments: { url: "https://www.figma.com/design/example/Page?node-id=1-2" } });
+  const image = result.content[0];
+  assert.equal(image.type, "image", image.text);
+  assert.equal(image.mimeType, "image/png");
+  assert.equal(Buffer.from(image.data, "base64").readUInt32BE(16), 1);
+});
+
+test("component examples use the requested page and retain single-example compatibility", async () => {
+  const args = { resourceType: "tg/components/title", exampleRoot: PAGE, exampleLimit: 2 };
+  const details = await call("aem_get_component", args);
+  assert.equal(details.examples.length, 2);
+  assert.deepEqual(details.example, details.examples[0]);
+  for (const example of details.examples) assert.ok(example.path.startsWith(C + "/"));
+  const empty = await call("aem_get_component", { ...args, exampleRoot: "/content/other" });
+  assert.deepEqual(empty.examples, []);
+  assert.ok(empty.fields.length);
+});
+
+test("rendered sections expose wrapper classes and exclude scripts and form values", async () => {
+  const page = aem.get(PAGE);
+  page.testHtml = '<main><section>First</section><section class="hero"><h1>Travel</h1><script>hidden()</script><input value="secret"></section></main>';
+  try {
+    const args = { path: PAGE, selector: "main section", index: 1 };
+    const result = await call("aem_rendered_section", args);
+    assert.equal(result.matches, 2);
+    assert.match(result.html, /class="hero"/);
+    assert.match(result.html, /Travel/);
+    assert.doesNotMatch(result.html, /hidden|secret|First/);
+    assert.match((await call("aem_rendered_section", { ...args, index: 2 })).error, /2 matches/);
+  } finally {
+    delete page.testHtml;
+  }
 });
