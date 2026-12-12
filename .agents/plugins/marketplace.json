@@ -1,0 +1,12 @@
+{
+  "name": "tgaem-plugins",
+  "interface": { "displayName": "TGAEM plugins" },
+  "plugins": [
+    {
+      "name": "aem-page-builder",
+      "source": { "source": "local", "path": "./plugins/aem-page-builder" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

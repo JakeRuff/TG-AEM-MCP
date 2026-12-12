@@ -21,11 +21,13 @@ const property = z.enum([
 ]);
 export const previewChanges = z.array(z.strictObject({
   selector: z.string().min(1).max(500),
+  atWidths: z.array(width).min(1).max(5).optional().describe("Only apply at these requested capture widths"),
+  open: z.boolean().optional().describe("Set the open state of a native details element"),
   styles: z.partialRecord(property, z.string().min(1).max(160).regex(/^[\w\s.,%#()+-]+$/)
     .refine(value => !/url\s*\(/i.test(value), "External resources are disabled")).optional(),
   text: z.string().max(1000).optional(),
-}).refine(change => change.text !== undefined || Object.keys(change.styles ?? {}).length > 0,
-  "Provide styles or text")).min(1).max(30);
+}).refine(change => change.open !== undefined || change.text !== undefined || Object.keys(change.styles ?? {}).length > 0,
+  "Provide styles, text or open")).min(1).max(30);
 
 export async function applyPreview(tab: Page, changes: z.infer<typeof previewChanges>) {
   await tab.evaluate(async edits => {
@@ -34,6 +36,10 @@ export async function applyPreview(tab: Page, changes: z.infer<typeof previewCha
       const el = matches[0];
       if (matches.length !== 1 || !(el instanceof HTMLElement) || !document.body.contains(el))
         throw new Error("Choose one body element for " + edit.selector);
+      if (edit.open !== undefined) {
+        if (!(el instanceof HTMLDetailsElement)) throw new Error("Only native details supports open");
+        el.open = edit.open;
+      }
       if (edit.text !== undefined) {
         if (el.childElementCount || !el.matches("h1,h2,h3,h4,h5,h6,p,span,small,strong,em,a,button,label,li,div"))
           throw new Error("Choose a plain text leaf for " + edit.selector);

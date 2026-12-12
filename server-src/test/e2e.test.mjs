@@ -548,7 +548,7 @@ test("transient reads retry once after a 503 and failed writes are not repeated"
 
 test("preview edits stay in isolated captures", { skip: !process.env.AEM_CHROME_PATH }, async () => {
   const page = aem.get(PAGE);
-  Object.defineProperty(page, "testHtml", { configurable: true, value: '<style>div{background:red;height:60px}</style><div id="reference"></div><div></div>' });
+  Object.defineProperty(page, "testHtml", { configurable: true, value: '<style>div{background:red;height:60px}</style><div id="reference"></div><div></div><details><summary>Plan</summary><p>More</p></details>' });
   try {
     const args = { page: PAGE, selector: "#reference", widths: [800,390], summaryOnly: true };
     const preview = [{ selector: "#reference", text: "Test", styles: { "background-color": "green" } }];
@@ -556,6 +556,16 @@ test("preview edits stay in isolated captures", { skip: !process.env.AEM_CHROME_
     const mock = await call("aem_render", { ...args, preview });
     assert.equal(mock.length, 2, JSON.stringify(mock));
     assert.ok(mock.every(view => view.previewOnly && view.metrics[0].background === "rgb(0, 128, 0)"));
+    const paired = await call("aem_render", { ...args, includeBaseline: true,
+      preview: [{ ...preview[0], atWidths: [390] }] });
+    assert.deepEqual(paired.map(v => [v.width, v.previewOnly, v.metrics[0].background]), [
+      [800, false, "rgb(255, 0, 0)"], [390, false, "rgb(255, 0, 0)"], [390, true, "rgb(0, 128, 0)"],
+    ]);
+    const disclosure = await call("aem_render", { ...args, widths: [390], selector: "details",
+      includeBaseline: true, preview: [{ selector: "details", open: true }] });
+    assert.ok(disclosure[1].metrics[0].height > disclosure[0].metrics[0].height);
+    assert.match((await call("aem_render", { ...args, preview: [{ ...preview[0], atWidths: [500] }] })).error, /atWidths/);
+    assert.match((await call("aem_render", { ...args, preview: [{ selector: "#reference", open: true }] })).error, /native details/);
     const fresh = await call("aem_render", args);
     assert.equal(fresh[0].previewOnly, false);
     assert.equal(fresh[0].metrics[0].background, "rgb(255, 0, 0)");

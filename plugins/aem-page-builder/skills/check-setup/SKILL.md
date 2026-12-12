@@ -1,16 +1,12 @@
 ---
 name: check-setup
-description: Check the AEM page builder connection and settings, and explain how to fix anything that is wrong.
-disable-model-invocation: true
-allowed-tools: mcp__plugin_aem-page-builder_aem__aem_info mcp__plugin_aem-page-builder_aem__aem_read_result
+description: Check the AEM connection, browser, permissions and optional integrations in Claude Code or Codex.
 ---
 
-Run `aem_info` on the aem server and report in a short list:
+Call aem_info. If setupRequired is true, describe the local setup below. Never request secrets in chat, read the profile into the conversation or print credentials.
 
-- **Target**: connected or not. If it failed, explain the likely cause from the message: wrong URL, author not running, wrong user or password (401/403), or an expired login-token cookie (a redirect). Settings are changed with `/plugin`, then **aem-page-builder**, then **Configure options**; restart the conversation after changing them.
-- Report standard writable paths and direct node paths separately. Empty lists mean read-only access for those operations.
-- **Uploads and publishing**: on or off.
-- Report the private task folder, availability of bundled recipes and Chrome detection. Missing Chrome only affects visual checks.
-- **Source instance and Figma token**: configured or not; both are optional.
+- Claude Code uses the plugin Configure options form. Check the author URL, author account or session cookie, then restart the conversation.
+- Codex uses ~/.aem-mcp/codex.json in the user home. The user should create it privately outside the project, with mode 600 on macOS or Linux. Use AEM_URL and either AEM_USER with AEM_PASSWORD or AEM_COOKIE. Restart Codex after saving. Leave write settings absent for read-only use.
+- If the server is missing check Node.js 20.18.1 or newer, the installed plugin and MCP startup diagnostics.
 
-If the aem server's tools are not available at all, tell the user to open `/mcp` and check that the plugin's `aem` server is enabled and shows Connected, and that Node.js 20.18.1 or newer is installed.
+Report the target, writable paths and direct edit roots separately, upload and publishing flags, evidence folder, guides and browser availability. Source author and Figma are optional. A redirect can mean an expired cookie. A 403 can indicate missing permissions.

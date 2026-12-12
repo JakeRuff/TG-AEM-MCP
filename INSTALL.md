@@ -1,6 +1,8 @@
 # AEM 6.5 Page Builder
 
-Install in Claude Code with access to the team marketplace and Node.js 20.18.1 or newer.
+Use Claude Code or local Codex with access to the team marketplace and Node.js 20.18.1 or newer.
+
+## Claude Code
 
 ```text
 /plugin marketplace add JakeRuff/TG-AEM-MCP
@@ -11,13 +13,53 @@ Choose user scope to work across projects. The plugin includes its MCP server, d
 
 Open the plugin options and enter your author URL and a non-admin account or login-token cookie. Leave writable paths and direct node paths empty for read-only use. Keep uploads and publishing disabled. Start a new conversation and run `/aem-page-builder:check-setup`. Confirm the target and permissions before proceeding.
 
+## Codex
+
+In a terminal with access to the team repository, run these commands after the release reaches the default branch.
+
+```sh
+codex plugin marketplace add JakeRuff/TG-AEM-MCP
+codex plugin add aem-page-builder@tgaem-plugins
+```
+
+For a local build replace the repository name in the first command with the absolute path to the marketplace root. Restart Codex. The plugin exposes only `aem_info` until configured.
+
+Create `~/.aem-mcp/codex.json` in your private home folder. On macOS or Linux create a private file before entering secrets.
+
+```sh
+mkdir -p "$HOME/.aem-mcp"
+(umask 077 && touch "$HOME/.aem-mcp/codex.json")
+chmod 600 "$HOME/.aem-mcp/codex.json"
+```
+
+Edit the file locally. This example is read-only.
+
+```json
+{
+  "AEM_URL": "https://author.example.com",
+  "AEM_USER": "your-author-account",
+  "AEM_PASSWORD": "replace-in-your-local-editor"
+}
+```
+
+Use HTTPS or local HTTP. For SSO replace both basic auth fields with `AEM_COOKIE` containing your login-token cookie. Secrets in this file are plaintext. Restrict access to your account, including on Windows. Keep it out of workspaces and chat.
+
+Optional settings include `AEM_ALLOWED_ROOTS` and `AEM_NODE_ROOTS` as comma-separated paths, `AEM_ALLOW_UPLOADS` and `AEM_ALLOW_PUBLISH` as JSON booleans, `FIGMA_TOKEN` and `AEM_SOURCE_URL` with source credentials. The Codex adapter ignores inherited author credentials and write permissions. Restart Codex after changes and ask it to run `aem_info` to check the target and access.
+
+## Shared behavior
+
 Try “Inspect the hero on /content/example/en/home. Show a tighter version at 1440 and 390 pixels without saving.” Replace the example with a page you can read. Chrome or Chromium is needed for visual checks. The Figma token and second author are optional.
 
 For changes, set writable paths narrowly. Direct node paths separately allow property edits on existing nodes, including shared policies. Review the dry run and verify readback and the rendered page. Publishing requires a separate request.
 
-The server stores evidence and saved work under `CLAUDE_PLUGIN_DATA/tasks` when available, otherwise `~/.aem-mcp/tasks`. Check the actual folder with `aem_info`. Protect it like author content. An explicit `AEM_TASK_DIR` overrides both defaults.
+The server stores evidence and saved work under `CLAUDE_PLUGIN_DATA/tasks` in Claude or `PLUGIN_DATA/tasks` in Codex when available, otherwise `~/.aem-mcp/tasks`. Check the actual folder with `aem_info`. Protect it like author content. Standalone MCP and Claude can override the folder with `AEM_TASK_DIR`.
 
 ## Use it
+
+See the [bundled workflow list](plugins/aem-page-builder/README.md#choosing-a-workflow) for each skill, the optional reviewer and write reminders.
+
+Try “Compare the current section with a tighter mobile layout at 390 and 1440 pixels. Keep desktop unchanged.” In `aem_render`, use `includeBaseline: true` and scope mobile edits to `atWidths: [390]`. The response contains the original and proposed mobile captures and a single original desktop capture.
+
 
 Ask in plain words, Claude picks the tools:
 
@@ -46,7 +88,7 @@ Review the dry run before applying. Check readback and the receipt under `<taskD
 
 ## Updating
 
-The owner rebuilds the server (`server-src/README.md`), raises `version` in `plugins/aem-page-builder/.claude-plugin/plugin.json` and pushes. Teammates get the update from `/plugins`. Your settings are kept.
+Maintainers bump the version in server-src with `npm version --no-git-tag-version <version>` and run `npm run bundle`. This syncs both plugin manifests. Test and commit both manifests, the package files and the server together. Both marketplaces use the same repository revision.
 
 ## Direct node edits
 

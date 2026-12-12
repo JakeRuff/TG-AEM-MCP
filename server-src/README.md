@@ -126,7 +126,7 @@ npm run bundle           # writes ../plugins/aem-page-builder/server/aem-server.
 AEM_MCP_SERVER=../plugins/aem-page-builder/server/aem-server.mjs npm test   # same tests against the bundle
 ```
 
-Commit the bundle and raise `version` in `plugins/aem-page-builder/.claude-plugin/plugin.json`, or teammates keep the old version.
+Use `npm version --no-git-tag-version <version>` before bundling. The bundle script synchronizes both host manifests. Commit both manifests and the bundle with the source.
 
 ## Setup without the plugin
 

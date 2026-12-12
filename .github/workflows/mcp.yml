@@ -24,7 +24,7 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run bundle
-      - run: git diff --exit-code --stat -- ../plugins/aem-page-builder/server/aem-server.mjs
+      - run: git diff --exit-code --stat -- ../plugins/aem-page-builder
       - run: npm test
         env:
           AEM_MCP_SERVER: ../plugins/aem-page-builder/server/aem-server.mjs

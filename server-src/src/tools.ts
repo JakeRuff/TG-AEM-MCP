@@ -189,21 +189,33 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   }, wrap((args: Parameters<Sites["clone"]>[0]) => sites.clone(args)));
 
   server.registerTool("aem_render", {
-    description: "Capture a page or CSS section at viewport widths in Chrome. Returns PNGs, capture IDs and computed layout metrics. Choose a unique selector. Optional preview edits apply only to this capture in isolated Chrome. Use unique selectors, plain leaf text and CSS properties in kebab-case.",
-    inputSchema: { page: pagePath, selector: shot.selector, widths, preview: previewChanges.optional(), summaryOnly: z.boolean().default(false).describe("Return only capture IDs and wrapper metrics without PNG payloads.") },
-  }, async ({ page, selector, widths, summaryOnly, preview }) => {
+    description: "Capture a unique wrapper in isolated Chrome. Optional preview edits affect only the capture. Use atWidths for responsive variants, open for native details, plain leaf text and kebab-case CSS. includeBaseline pairs original and proposed PNGs in report order.",
+    inputSchema: {
+      page: pagePath, selector: shot.selector, widths, preview: previewChanges.optional(),
+      includeBaseline: z.boolean().default(false),
+      summaryOnly: z.boolean().default(false).describe("Return capture IDs and wrapper metrics without PNG payloads."),
+    },
+  }, async ({ page, selector, widths, summaryOnly, preview, includeBaseline }) => {
     try {
+      if (includeBaseline && !preview) throw new Error("includeBaseline requires preview edits.");
+      if (preview?.some(edit => edit.atWidths?.some(w => !widths.includes(w))))
+        throw new Error("Every atWidths value must be in widths.");
       return await visual.browser(page, async open => {
-        const images = [];
-        const reports = [];
+        const images: { type: "image"; mimeType: string; data: string }[] = [];
+        const reports: unknown[] = [];
         for (const width of widths) {
           const tab = await open(width);
-          if (preview) await applyPreview(tab, preview);
-          const { data, ...report } = await visual.capture(tab, selector);
+          const edits = preview?.filter(edit => !edit.atWidths || edit.atWidths.includes(width)) ?? [];
+          const capture = async (previewOnly: boolean) => {
+            const { data, ...report } = await visual.capture(tab, selector);
+            reports.push({ ...report, previewOnly, metrics: summaryOnly ? report.metrics.slice(0, 1) : report.metrics,
+              captureId: visual.save(data) });
+            if (!summaryOnly) images.push({ type: "image", mimeType: "image/png", data: Buffer.from(data).toString("base64") });
+          };
+          if (includeBaseline && edits.length) await capture(false);
+          if (edits.length) await applyPreview(tab, edits);
+          await capture(edits.length > 0);
           await tab.close();
-          reports.push({ ...report, previewOnly: Boolean(preview), metrics: summaryOnly ? report.metrics.slice(0, 1) : report.metrics, captureId: visual.save(data) });
-          if (summaryOnly) continue;
-          images.push({ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") });
         }
         return { content: [{ type: "text" as const, text: JSON.stringify(reports) }, ...images] };
       });
