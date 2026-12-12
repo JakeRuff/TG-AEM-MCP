@@ -81,7 +81,7 @@ export function initialRepo() {
     content: { "jcr:primaryType": "sling:Folder",
       tg: { "jcr:primaryType": "cq:Page", us: { "jcr:primaryType": "cq:Page", en: { "jcr:primaryType": "cq:Page", "jcr:content": { "jcr:primaryType": "cq:PageContent", "jcr:title": "English" } } } },
       other: { "jcr:primaryType": "cq:Page", "jcr:content": { "jcr:primaryType": "cq:PageContent" } },
-      dam: { "jcr:primaryType": "sling:Folder", tg: { "jcr:primaryType": "sling:Folder", "hero.jpg": { "jcr:primaryType": "dam:Asset", "jcr:content": { "jcr:primaryType": "dam:AssetContent", metadata: { "jcr:primaryType": T, "dc:format": "image/jpeg", "tiff:ImageWidth": 1600, "tiff:ImageLength": 900 } } } } },
+      dam: { "jcr:primaryType": "sling:Folder", tg: { "jcr:primaryType": "sling:Folder", "hero.jpg": { "jcr:primaryType": "dam:Asset", "jcr:content": { "jcr:primaryType": "dam:AssetContent", metadata: { "jcr:primaryType": T, "dc:format": "image/jpeg", "prism:expirationDate": "Thu Dec 31 2026 00:00:00 GMT+0000", "tiff:ImageWidth": 1600, "tiff:ImageLength": 900 } } } } },
       experience: { "jcr:primaryType": "sling:Folder", tg: { "jcr:primaryType": "cq:Page", footer: { "jcr:primaryType": "cq:Page", master: { "jcr:primaryType": "cq:Page", "jcr:content": { "jcr:primaryType": "cq:PageContent", root: { "jcr:primaryType": T, "sling:resourceType": "tg/components/container", t: { "jcr:primaryType": T, "sling:resourceType": "tg/components/text", text: "<p>Footer</p>" } } } } } } },
       legacy: { "jcr:primaryType": "cq:Page", old: { "jcr:primaryType": "cq:Page", "jcr:content": { "jcr:primaryType": "cq:PageContent", "jcr:title": "Old", par: { "jcr:primaryType": T, "sling:resourceType": "foundation/components/parsys",
         t: { "jcr:primaryType": T, "sling:resourceType": "foundation/components/text", text: "<p>Hi</p>" },
@@ -348,6 +348,11 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
         let v = hint === "String[]" ? vals : vals.length > 1 ? vals : vals[0];
         if (hint === "Boolean") v = v === "true";
         if (hint === "Long" || hint === "Double") v = Number(v);
+        if (hint === "Date") {
+          // Sling's JSON renders dates like "Sat Dec 12 2026 10:00:00 GMT+0000", without milliseconds.
+          const [day, date, month, year, time] = new Date(v.replace(/([+-]\d{2})(\d{2})$/, "$1:$2")).toUTCString().replace(",", "").split(" ");
+          v = `${day} ${month} ${date} ${year} ${time} GMT+0000`;
+        }
         const [pp, name] = p.includes("/") ? [p.slice(0, p.lastIndexOf("/")), p.slice(p.lastIndexOf("/") + 1)] : ["", p];
         const target = pp ? ensure(`${path}/${pp}`) : node;
         target[name] = v;

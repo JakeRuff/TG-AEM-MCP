@@ -3,7 +3,7 @@
 // that follows Sling's limits on deep JSON reads.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -11,6 +11,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { startMockAem } from "./mock-aem.mjs";
 import { wkndSite, PAGE, MAIN, BIG_PAGE, LANDING, ASSET } from "./wknd-site.mjs";
 import { AemClient } from "../dist/aem.js";
+import { Visual } from "../dist/visual.js";
 
 let aem, client;
 const TASK = "regression";
@@ -326,4 +327,20 @@ test("dot segments never reach AEM, and a missing capture or job says what to do
   const id = "00000000-0000-4000-8000-000000000000";
   assert.match((await call("aem_compare_visual", { reference: id, actual: id })).error, /not found\. Capture again/);
   assert.match((await call("aem_build_pages", { jobId: id })).error, /not found\. Preview the plans again/);
+});
+
+test("captures older than a week are pruned unless a learned profile refers to them", () => {
+  const dir = join(mkdtempSync(join(tmpdir(), "aem-mcp-")), "captures");
+  mkdirSync(dir);
+  const old = new Date(Date.now() - 8 * 24 * 3600_000);
+  const file = (id) => join(dir, id + ".png");
+  const [stale, sample, recent] = ["1", "2", "3"].map((n) => `00000000-0000-4000-8000-00000000000${n}`);
+  for (const id of [stale, sample, recent]) writeFileSync(file(id), "x");
+  writeFileSync(join(dir, "notes.txt"), "x");
+  for (const path of [file(stale), file(sample), join(dir, "notes.txt")]) utimesSync(path, old, old);
+  const visual = new Visual(new AemClient({ url: aem.url }), dir);
+  visual.keep = () => [sample];
+  const fresh = visual.save(new Uint8Array([1]));
+  assert.deepEqual([stale, sample, recent, fresh].map((id) => existsSync(file(id))), [false, true, true, true]);
+  assert.ok(existsSync(join(dir, "notes.txt")));
 });

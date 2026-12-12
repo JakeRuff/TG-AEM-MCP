@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import puppeteer, { type Page } from "puppeteer-core";
@@ -11,14 +11,39 @@ export const shot = { selector: z.string().min(1).default("body"), width: width.
 export const widths = z.array(width).min(1).max(5).default([1440, 768, 390]);
 export const captureId = z.string().uuid();
 
+const CAPTURE_MAX_AGE_MS = 7 * 24 * 3600_000;
+const PRUNE_INTERVAL_MS = 3600_000;
+
 export class Visual {
+  private pruned = 0;
+  /** Capture IDs that must outlive the age limit, such as samples in learned profiles. */
+  keep: () => Iterable<string> = () => [];
+
   constructor(private client: AemClient, private directory: string) {}
 
   save(data: Uint8Array) {
     const id = randomUUID();
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     writeFileSync(join(this.directory, id + ".png"), data, { mode: 0o600 });
+    this.prune();
     return id;
+  }
+
+  /** Delete captures older than a week unless something still refers to them. Never fails a capture. */
+  private prune() {
+    if (Date.now() - this.pruned < PRUNE_INTERVAL_MS) return;
+    this.pruned = Date.now();
+    try {
+      const keep = new Set(this.keep());
+      for (const name of readdirSync(this.directory)) {
+        const id = name.slice(0, -4);
+        if (!name.endsWith(".png") || !captureId.safeParse(id).success || keep.has(id)) continue;
+        const file = join(this.directory, name);
+        if (Date.now() - statSync(file).mtimeMs > CAPTURE_MAX_AGE_MS) rmSync(file, { force: true });
+      }
+    } catch {
+      /* Housekeeping only: retried on a later capture. */
+    }
   }
 
   read(id: string) {

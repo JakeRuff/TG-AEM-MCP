@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { AemClient } from "./aem.js";
@@ -128,6 +128,17 @@ export class Sites {
   private read(id: string): Pattern[] {
     const file = join(this.directory, "profiles", id + ".json");
     return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
+  }
+
+  /** Capture IDs used as samples by any stored profile. */
+  referencedCaptures() {
+    const dir = join(this.directory, "profiles");
+    const ids: string[] = [];
+    for (const name of existsSync(dir) ? readdirSync(dir) : []) {
+      if (!name.endsWith(".json")) continue;
+      for (const pattern of this.read(name.slice(0, -5))) for (const sample of pattern.samples ?? []) ids.push(sample.captureId);
+    }
+    return ids;
   }
 
   async learn(args: Scope & { references: string[]; samples: Sample[] }) {

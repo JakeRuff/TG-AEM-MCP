@@ -8,6 +8,11 @@ export const nodeChanges = z.record(z.string(), value);
 type Changes = z.infer<typeof nodeChanges>;
 type Preview = { path: string; task: string; before: Record<string, unknown>; after: Changes; expires: number };
 
+/** How Sling's JSON renders a Date property. The JSON carries no type, so the shape is the only signal. */
+const JCR_DATE = /^[A-Z][a-z]{2} [A-Z][a-z]{2} \d{2} \d{4} \d{2}:\d{2}:\d{2} GMT[+-]\d{4}$/;
+const isJcrDate = (v: unknown): v is string => typeof v === "string" && JCR_DATE.test(v);
+const seconds = (v: unknown) => Math.floor(Date.parse(String(v)) / 1000);
+
 function checkPath(path: string) {
   const segments = path.split("/").slice(1);
   if (!path.startsWith("/") || segments.some((s) => !s || s === "." || s === ".." || /[\\%?#;\x00-\x1f]/.test(s))) {
@@ -79,17 +84,30 @@ export class NodeEditor {
       this.previews.delete(previewId!);
     }
     const before = properties(await this.client.getJson(path, 1), keys);
+    // Keep Date properties as dates: posting them as text would silently retype them to String.
+    const dates = keys.filter((key) => isJcrDate(before[key]));
+    for (const key of dates) {
+      const item = after[key];
+      if (typeof item !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(item) || !Number.isFinite(Date.parse(item))) {
+        throw new AemError(`${key} is a Date property. Supply an ISO 8601 date such as 2026-01-31T09:00:00Z.`);
+      }
+    }
     if (dryRun) {
       const id = randomUUID();
       const expires = Date.now() + 600_000;
       if (this.previews.size >= 100) this.previews.delete(this.previews.keys().next().value!);
       this.previews.set(id, { path, task, before, after, expires });
-      return { dryRun, path, before, after, previewId: id, expiresAt: new Date(expires).toISOString(),
+      return { dryRun, path, before, after, dateProperties: dates.length ? dates : undefined, previewId: id, expiresAt: new Date(expires).toISOString(),
         warning: path.startsWith("/conf/") ? "Shared configuration can affect every page using it." : undefined };
     }
     if (!plan || JSON.stringify(before) !== JSON.stringify(plan.before)) throw new AemError("Node changed since preview. Dry-run again.");
     const pairs: [string, string][] = [];
     for (const [key, item] of Object.entries(after)) {
+      if (dates.includes(key)) {
+        // A format every Sling POST servlet version parses.
+        pairs.push([`./${key}@TypeHint`, "Date"], [`./${key}`, new Date(String(item)).toISOString().replace("Z", "+0000")]);
+        continue;
+      }
       const hint = Array.isArray(item) ? "String[]" : typeof item === "boolean" ? "Boolean" :
         typeof item === "number" ? (Number.isInteger(item) ? "Long" : "Double") : "String";
       pairs.push([`./${key}@TypeHint`, hint]);
@@ -102,7 +120,9 @@ export class NodeEditor {
     try {
       await this.client.postParams(path, pairs);
       const actual = properties(await this.client.getJson(path, 1), keys);
-      receipt.readback.mismatches = keys.filter((key) => JSON.stringify(actual[key]) !== JSON.stringify(after[key]));
+      receipt.readback.mismatches = keys.filter((key) => dates.includes(key)
+        ? seconds(actual[key]) !== seconds(after[key])
+        : JSON.stringify(actual[key]) !== JSON.stringify(after[key]));
       receipt.readback.ok = !receipt.readback.mismatches.length;
       delete receipt.error;
     } catch (error) {

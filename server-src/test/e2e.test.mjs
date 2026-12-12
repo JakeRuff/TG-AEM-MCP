@@ -385,6 +385,21 @@ test("direct edits refuse unsafe fields, changed values and paths outside the co
   assert.equal(aem.get(path)["dc:title"], "New title");
 });
 
+test("direct edits keep Date properties as dates", async () => {
+  const path = "/content/dam/tg/hero.jpg/jcr:content/metadata";
+  const edit = (value, extra = {}) => call("aem_edit_node", { path, set: { "prism:expirationDate": value }, ...extra });
+  for (const bad of ["next week", "5", true]) assert.match((await edit(bad)).error, /Date property/);
+  const preview = await edit("2027-03-01T12:30:00.250+01:00");
+  assert.deepEqual(preview.dateProperties, ["prism:expirationDate"]);
+  const mark = aem.log.length;
+  const applied = await edit("2027-03-01T12:30:00.250+01:00", { previewId: preview.previewId, dryRun: false });
+  assert.equal(applied.readback.ok, true, JSON.stringify(applied));
+  const posted = new URLSearchParams(aem.log.slice(mark).find((l) => l.method === "POST").body);
+  assert.equal(posted.get("./prism:expirationDate@TypeHint"), "Date");
+  assert.equal(posted.get("./prism:expirationDate"), "2027-03-01T11:30:00.250+0000");
+  assert.equal(aem.get(path)["prism:expirationDate"], "Mon Mar 01 2027 11:30:00 GMT+0000");
+});
+
 test("figma_preview returns a native MCP image for the URL's frame", async () => {
   const result = await client.callTool({ name: "figma_preview", arguments: { url: "https://www.figma.com/design/example/Page?node-id=1-2" } });
   const image = result.content[0];
@@ -582,6 +597,26 @@ test("Chromium measures responsive sections and trials policy classes before app
     assert.equal((await call("aem_compare_visual", { reference, actual: applied.actual.captureId })).error, 0);
   } finally {
     delete page.testHtml;
+  }
+});
+
+test("a correction within rendering noise is not proposed", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  const kicker = aem.get(C + "/kicker");
+  const saved = kicker["cq:styleIds"];
+  kicker["cq:styleIds"] = ["1001"];
+  // Dropping the style fixes a single pixel of a 800x60 crop.
+  Object.defineProperty(page, "testHtml", { configurable: true, value: `<style>body{margin:0}div{height:60px;background:red}
+    #dot{width:1px;height:1px}.cmp-title--display #dot{background:blue}</style><div id="reference"></div><div id="hero" class="cmp-title--display"><div id="dot"></div></div>` });
+  try {
+    const rendered = await client.callTool({ name: "aem_render", arguments: { page: PAGE, selector: "#reference", widths: [800], summaryOnly: true } });
+    const reference = JSON.parse(rendered.content[0].text)[0].captureId;
+    const result = await call("aem_auto_correct", { page: PAGE, section: "root/container/kicker", selector: "#hero", width: 800, reference, candidates: [[]] });
+    assert.equal(result.action, "no improvement", JSON.stringify(result));
+    assert.ok(result.baseline.error > 0 && result.baseline.error < result.minimumGain);
+  } finally {
+    delete page.testHtml;
+    if (saved === undefined) delete kicker["cq:styleIds"]; else kicker["cq:styleIds"] = saved;
   }
 });
 

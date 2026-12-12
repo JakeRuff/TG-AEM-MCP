@@ -17,6 +17,8 @@ export const correction = z.object({
   approvedStyles: z.array(z.string()).optional(),
 });
 type Args = z.infer<typeof correction> & { task: string; dryRun: boolean };
+/** Smallest summed error reduction that counts as an improvement. Below this, sub-pixel rendering noise can win. */
+export const MIN_GAIN = 0.0005;
 
 
 export class Correction {
@@ -121,12 +123,12 @@ export class Correction {
 
     const trials = await measure(true);
     let winner = -1;
-    let gain = 0;
+    let gain = MIN_GAIN;
     for (const [i] of candidates.entries()) {
       const gains = trials.map(t => t.baseline.error - t.attempts[i].error);
       if (gains.some(g => g < 0)) continue;
       const total = gains.reduce((sum, g) => sum + g, 0);
-      if (total > gain) {
+      if (total >= gain) {
         gain = total;
         winner = i;
       }
@@ -140,7 +142,7 @@ export class Correction {
       return { width: t.width, baseline, best: { ...best, ids: selected } };
     });
     const trial = { ...comparisons[0], views: comparisons };
-    if (winner < 0) return { ...trial, action: "no improvement" };
+    if (winner < 0) return { ...trial, action: "no improvement", minimumGain: MIN_GAIN };
     if (!dryRun && JSON.stringify(approvedStyles) !== JSON.stringify(selected)) throw new Error("Preview and approve the winning IDs first.");
     const path = page + "/jcr:content/" + section;
     const update = await this.builder.update(page, [{ path, styles: { expected: ids, value: selected } }], args);
@@ -149,7 +151,7 @@ export class Correction {
     try {
       const actualViews = (await measure(false)).map(t => ({ width: t.width, ...report(t.baseline) }));
       const gains = actualViews.map((v, i) => comparisons[i].baseline.error - v.error);
-      const improved = gains.every(g => g >= 0) && gains.some(g => g > 0);
+      const improved = gains.every(g => g >= 0) && gains.reduce((sum, g) => sum + g, 0) >= MIN_GAIN;
       let learnedProfile;
       let learningError;
       if (improved) {

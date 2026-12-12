@@ -140,6 +140,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
 
   const visual = new Visual(target, join(cfg.taskDir, "captures"));
   const sites = new Sites(target, policies, registry, builder, cfg.taskDir, visual);
+  visual.keep = () => sites.referencedCaptures();
   const section = { page: pagePath, section: relativePath };
   const writeOptions = { task: taskArg, dryRun: dryRunArg };
 

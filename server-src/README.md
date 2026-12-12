@@ -136,7 +136,7 @@ This folder is the server's source. The plugin runs a single bundled file, built
 
 ```sh
 npm install
-npm test                 # 52 tests with AEM_CHROME_PATH
+npm test                 # 57 tests with AEM_CHROME_PATH
 npm run bundle           # writes ../plugins/aem-page-builder/server/aem-server.mjs
 AEM_MCP_SERVER=../plugins/aem-page-builder/server/aem-server.mjs npm test   # same tests against the bundle
 ```
@@ -148,7 +148,7 @@ Commit the bundle and raise `version` in `plugins/aem-page-builder/.claude-plugi
 ```sh
 npm install
 npm run build
-npm test                              # 52 tests with AEM_CHROME_PATH: MCP client → server → mock AEM with real dialogs and policies
+npm test                              # 57 tests with AEM_CHROME_PATH: MCP client → server → mock AEM with real dialogs and policies
 node test/probes.mjs dist/index.js    # the 15 review probes against this build
 ```
 
@@ -247,6 +247,6 @@ Use a staging author with read access and Chrome. Give each agent the same mocku
 }]
 ```
 
-Set `AEM_URL`, AEM credentials, `FIGMA_TOKEN` and optionally `AEM_CHROME_PATH` in the environment. From server-src run `npm run test:live -- /path/to/cases.json`. The bundled server starts with write roots empty, uploads and publishing disabled. It checks discovery, inventory, server rendering and screenshots. Captures persist under the task directory.
+Set `AEM_URL`, AEM credentials, `FIGMA_TOKEN` and optionally `AEM_CHROME_PATH` in the environment. From server-src run `npm run test:live -- /path/to/cases.json`. The bundled server starts with write roots empty, uploads and publishing disabled. It checks discovery, inventory, server rendering and screenshots. Captures stay under the task directory for a week.
 
 The report subtracts independent results from MCP results. Negative deltas favor MCP. Check each width separately and review content, accessibility, links and editability manually. Timings and interventions come from your run log. The script scores completed pages and does not launch agents. Fixture scores only validate the calculation.
