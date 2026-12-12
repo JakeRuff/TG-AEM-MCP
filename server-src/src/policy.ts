@@ -66,7 +66,7 @@ export class PolicyResolver {
     };
   }
 
-  private trees(template: string): Promise<TemplateTrees> {
+  trees(template: string): Promise<TemplateTrees> {
     let p = this.templates.get(template);
     if (!p) {
       const read = async (rel: string) => {
@@ -126,7 +126,7 @@ export class PolicyResolver {
     }
   }
 
-  private policyNode(confRoot: string, rel: string): Promise<{ path: string; node: any } | null> {
+  policyNode(confRoot: string, rel: string): Promise<{ path: string; node: any } | null> {
     const key = `${confRoot}|${rel}`;
     let p = this.policyNodes.get(key);
     if (!p) {

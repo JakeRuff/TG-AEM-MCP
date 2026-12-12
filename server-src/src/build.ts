@@ -1,6 +1,6 @@
-import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
+import { renameSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { AemClient, AemError } from "./aem.js";
 import { ComponentRegistry } from "./dialog.js";
 import { PolicyResolver } from "./policy.js";
@@ -9,12 +9,14 @@ import { trimJcr } from "./jcr.js";
 
 export interface Receipt {
   id: string;
-  kind: "build" | "update" | "page";
+  kind: "build" | "update" | "page" | "node" | "snapshot";
   task: string;
   createdAt: string;
   target: string;
   page: string;
   parentPath?: string;
+  verifiedOrder?: string[];
+  contentAccepted?: boolean;
   nodes: { path: string; intended: any; snapshot?: any; status: "created" | "missing" | "unknown" }[];
   updates?: { path: string; before: Record<string, unknown>; after: Record<string, unknown>; error?: string }[];
   readback: { ok: boolean; mismatches: string[] };
@@ -61,7 +63,9 @@ export function sameValue(a: unknown, b: unknown): boolean {
 /** Deep equality ignoring authoring metadata. */
 export function sameTree(a: any, b: any): string[] {
   const diffs: string[] = [];
+  const childNames = (node: any) => Object.keys(node).filter(k => isNode(node[k]));
   const walk = (x: any, y: any, p: string) => {
+    if (JSON.stringify(childNames(x)) !== JSON.stringify(childNames(y))) diffs.push(`${p}: child names or order changed`);
     const keys = new Set([...Object.keys(x ?? {}), ...Object.keys(y ?? {})].filter((k) => !META.test(k)));
     for (const k of keys) {
       const xv = x?.[k];
@@ -77,7 +81,7 @@ export function sameTree(a: any, b: any): string[] {
 }
 
 /** Multifield rows in order, without node names or node types (authors' rows are not always item0..n). */
-function rows(node: any): any[] {
+export function rows(node: any): any[] {
   if (!isNode(node)) return [];
   return Object.values(node)
     .filter(isNode)
@@ -119,6 +123,8 @@ export function flattenTree(prefix: string, tree: any, out: [string, string][] =
 
 const newId = () => `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
 
+export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
 export class Builder {
   private compiler: PlanCompiler;
 
@@ -130,7 +136,9 @@ export class Builder {
     const dir = join(this.taskDir, safe(r.task), "receipts");
     mkdirSync(dir, { recursive: true });
     const file = join(dir, `${r.id}.json`);
-    writeFileSync(file, JSON.stringify(r, null, 2));
+    const temporary = file + "." + randomUUID() + ".tmp";
+    writeFileSync(temporary, JSON.stringify(r, null, 2), { mode: 0o600 });
+    renameSync(temporary, file);
     return file;
   }
 
@@ -175,8 +183,11 @@ export class Builder {
     return file;
   }
 
-  async build(plan: BuildPlan, opts: { dryRun: boolean; task: string }) {
+  async build(plan: BuildPlan, opts: { dryRun: boolean; task: string; fingerprint?: string; onPending?: (id: string) => void }) {
     const compiled = await this.compiler.compile(plan);
+    if (opts.fingerprint && opts.fingerprint !== digest([plan, compiled.nodes])) {
+      compiled.errors.push("Compiled output changed since preview. Review a new plan for the remaining pages.");
+    }
     for (const n of compiled.nodes) {
       try {
         this.aem.assertWritable(`${compiled.parentPath}/${n.name}`);
@@ -202,10 +213,10 @@ export class Builder {
     }
     if (!report.valid) throw new AemError(`Plan refused:\n- ${compiled.errors.join("\n- ")}`);
     this.assertCanRecord(opts.task);
-    return this.write(compiled, plan, opts.task);
+    return this.write(compiled, plan, opts.task, opts.onPending);
   }
 
-  private async write(c: Compiled, plan: BuildPlan, task: string) {
+  private async write(c: Compiled, plan: BuildPlan, task: string, onPending?: (id: string) => void) {
     // Last-moment parent comparison: refuse if the container changed since validation.
     const now = await this.aem.getJson(c.parentPath, 1);
     const nowChildren = Object.keys(now).filter((k) => isNode(now[k]));
@@ -217,11 +228,16 @@ export class Builder {
     receipt.parentPath = c.parentPath;
     receipt.nodes = c.nodes.map((n) => ({ path: `${c.parentPath}/${n.name}`, intended: n.tree, status: "unknown" as const }));
 
+    receipt.error = "Build pending or interrupted. Inspect the page before retrying.";
+    this.saveReceipt(receipt);
+    onPending?.(receipt.id);
     try {
       // One request for the whole plan: all components are stored, or none.
       const pairs: [string, string][] = [];
       for (const n of c.nodes) flattenTree(`./${n.name}`, n.tree, pairs);
       await this.aem.postParams(c.parentPath, pairs);
+      receipt.contentAccepted = true;
+      delete receipt.error;
       // Placement is a separate step; content is already complete if it fails.
       if (plan.position && plan.position !== "last") {
         let prev: string | undefined;
@@ -239,16 +255,31 @@ export class Builder {
       try {
         const actual = await this.aem.getJson(node.path, "infinity");
         node.snapshot = trimJcr(actual);
-        node.status = "created";
+        node.status = receipt.contentAccepted ? "created" : "unknown";
         compareTree(node.intended, actual, node.path, receipt.readback.mismatches);
       } catch (e: any) {
         node.status = e.status === 404 ? "missing" : "unknown";
         if (!receipt.error) receipt.readback.mismatches.push(`${node.path}: not readable after write (${e.message})`);
       }
     }
-    if (!receipt.error && c.nodes.length > 1) {
-      const order = Object.keys(await this.aem.getJson(c.parentPath, 1)).filter((k) => c.nodes.some((n) => n.name === k));
-      if (order.join("|") !== c.nodes.map((n) => n.name).join("|")) receipt.readback.mismatches.push(`${c.parentPath}: new components are ordered ${order.join(", ")} (expected ${c.nodes.map((n) => n.name).join(", ")})`);
+    if (!receipt.error) {
+      try {
+        const parent = await this.aem.getJson(c.parentPath, 1);
+        const actual = Object.keys(parent).filter((key) => isNode(parent[key]));
+        const expected = [...nowChildren];
+        const [placement, anchor] = (plan.position || "last").split(" ");
+        let index = expected.length;
+        if (placement === "first") index = 0;
+        if (placement === "before") index = expected.indexOf(anchor);
+        if (placement === "after") index = expected.indexOf(anchor) + 1;
+        expected.splice(index, 0, ...c.nodes.map((node) => node.name));
+        receipt.verifiedOrder = actual;
+        if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+          receipt.readback.mismatches.push(`${c.parentPath}: expected order ${expected.join(", ")}, found ${actual.join(", ")}`);
+        }
+      } catch (e: any) {
+        receipt.readback.mismatches.push(`${c.parentPath}: could not verify order (${e.message})`);
+      }
     }
     receipt.readback.ok = !receipt.error && receipt.readback.mismatches.length === 0;
     const file = this.saveReceipt(receipt);
@@ -260,7 +291,9 @@ export class Builder {
       warnings: c.warnings,
       receipt: { task, id: receipt.id, file },
       editorUrl: `${this.aem.cfg.url}/editor.html${c.page}.html`,
-      next: "Verify visually in the browser (render-check, AEM.compare) at the agreed viewports.",
+      next: receipt.readback.ok
+        ? "Verify visually in the browser (render-check, AEM.compare) at the agreed viewports."
+        : "Inspect the receipt and current page before retrying. Content may already exist.",
     };
   }
 
@@ -271,8 +304,8 @@ export class Builder {
     if (r.target !== this.aem.cfg.url) throw new AemError(`This receipt was written against ${r.target}; the server is connected to ${this.aem.cfg.url}.`);
     const results: any[] = [];
     for (const n of r.nodes) {
-      if (!n.snapshot) {
-        results.push({ path: n.path, action: "skip", reason: "not created by this build" });
+      if (!n.snapshot || n.status !== "created" || (r.error && !r.contentAccepted)) {
+        results.push({ path: n.path, action: "skip", reason: "creation by this build could not be verified" });
         continue;
       }
       this.aem.assertWritable(n.path);
@@ -410,6 +443,13 @@ export class Builder {
           results.push({ path: ch.path, action: "skipped", reason: "component changed during the update" });
           continue;
         }
+        // Persist the before-image before each POST, even in a multi-component update.
+        this.saveReceipt({
+          ...receipt,
+          updates: [...receipt.updates, entry],
+          readback: { ok: false, mismatches: [...receipt.readback.mismatches] },
+          error: "Update pending or interrupted. Inspect the component before retrying.",
+        });
         wrote = true;
         await this.aem.postParams(ch.path, pairs);
 

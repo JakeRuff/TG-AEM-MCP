@@ -4,7 +4,10 @@ import { PageContext, PolicyResolver } from "./policy.js";
 import { checkRte } from "./rte.js";
 import { nodeName } from "./jcr.js";
 
+// Only trusted clone conversion can supply repository layout metadata.
+export const responsiveGrid = Symbol("responsiveGrid");
 export interface PlanComponent {
+  [responsiveGrid]?: Record<string, unknown>;
   type: string;
   name?: string;
   styles?: string[];
@@ -220,6 +223,17 @@ export class PlanCompiler {
       if (parentIsPanel && allowed && !allowed.length) allowed = null;
     }
 
+    if (allowed && parentRt) {
+      const policy = await this.policies.policyFor(ctx, parentRel, parentRt);
+      for (const type of new Set(plan.components.map(c => c.type))) {
+        const rt = type.replace(/^\/(apps|libs)\//, "");
+        if (!policy || !rt.includes("/") || allowed.includes(rt)) continue;
+        const deployed = await this.registry.component(rt);
+        if (!deployed) continue;
+        const current = [policy.node.components ?? []].flat();
+        warnings.push(`Shared policy proposal for ${policy.path}: preserve ${JSON.stringify(current)} and add ${deployed.path} to components. Review all affected templates and obtain explicit policy approval first.`);
+      }
+    }
     const count = { n: 0 };
     const ids = collectIds(ctx.content);
     const names = new Set(existing);
@@ -306,6 +320,7 @@ export class PlanCompiler {
     const rel = parentRel ? `${parentRel}/${name}` : name;
 
     const tree: any = { "jcr:primaryType": "nt:unstructured", "sling:resourceType": rt };
+    if (pc[responsiveGrid]) tree["cq:responsive"] = pc[responsiveGrid];
     const acknowledged = new Set<string>(); // fields the plan sets to null on purpose
     for (const [key, value] of fieldEntries(pc)) {
       let prop = key;

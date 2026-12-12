@@ -9,7 +9,7 @@ export interface MappedComponent {
   fragment?: { path: string; components: MappedComponent[] } | { path: string; error: string };
 }
 
-const SKIP = /^(jcr:primaryType|sling:resourceType|cq:responsive|textIsRich)$/;
+const SKIP = /^(jcr:primaryType|sling:resourceType)$/;
 
 /**
  * Compact map of an existing page: every component with its authored properties, form
@@ -47,7 +47,7 @@ async function walk(aem: AemClient, node: any, rel: string, expand: boolean, dep
           if (!pv["sling:resourceType"]) props[pk] = trimJcr(pv);
           continue;
         }
-        props[pk] = typeof pv === "string" && pv.length > 1500 && !isForm ? pv.slice(0, 1500) + "…" : pv;
+        props[pk] = pv;
       }
       const mc: MappedComponent = { path, resourceType: rt, props };
       if (isForm) mc.form = true;
