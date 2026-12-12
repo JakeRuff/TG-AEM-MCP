@@ -192,6 +192,7 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
     n["jcr:lastModified"] = stamp();
   };
 
+  const faults = {};
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
     const path = decodeURIComponent(url.pathname);
@@ -207,6 +208,10 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
     const raw = Buffer.concat(chunks);
     log.push({ method: req.method, path, search: url.search, body: req.method === "GET" ? undefined : raw.toString() });
 
+    if (faults.unavailable === path) {
+      delete faults.unavailable;
+      return send(503, "temporarily unavailable", "text/plain");
+    }
     if (req.method === "GET") {
       if (path === "/libs/granite/csrf/token.json") return send(200, { token });
       if (path === "/bin/querybuilder.json") return send(200, query(url.searchParams));
@@ -215,7 +220,12 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
         const p = path.replace(/\.html$/, "");
         const n = get(p);
         if (!n) return send(404, "<html><title>404</title></html>", "text/html");
+        if (n.testHtml) return send(200, n.testHtml, "text/html");
         return send(200, `<html><head><title>${n["jcr:content"]?.["jcr:title"] ?? ""}</title></head><body>${JSON.stringify(n).length}</body></html>`, "text/html");
+      }
+      if (path === faults.failedPath) {
+        delete faults.failedPath;
+        return send(500, "readback failed");
       }
       if (path.endsWith(".json")) {
         const p = path.slice(0, -5);
@@ -256,6 +266,10 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
         return send(req.method === "PUT" ? 200 : 201, {});
       }
       const form = new URLSearchParams(raw.toString());
+      if (faults.concurrentChild && form.has("./" + faults.concurrentChild + "/jcr:primaryType")) {
+        get(path)[faults.concurrentChild] = { "jcr:primaryType": T, "sling:resourceType": "tg/components/title", "jcr:title": "Other author" };
+        return send(409, "Another author created the node", "text/plain");
+      }
       // A request that carries this marker fails as a whole, like a JCR constraint violation would.
       if (raw.includes("__FAIL__")) return send(500, "<div id=Status>500</div><div id=Message>javax.jcr.nodetype.ConstraintViolationException</div>", "text/html");
       if (path === "/bin/wcmcommand") {
@@ -295,6 +309,8 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
       if (form.has(":order")) {
         const [pp, name] = parentOf(path);
         const parent = get(pp);
+        if (faults.ignoreOrder) return send(200, {});
+        if (faults.failReadback) faults.failedPath = pp + ".1.json";
         const pos = form.get(":order");
         const props = Object.entries(parent).filter(([, v]) => !isNode(v));
         let kids = Object.entries(parent).filter(([, v]) => isNode(v));
@@ -378,7 +394,7 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address();
-      resolve({ url: `http://127.0.0.1:${port}`, repo, get, log, close: () => server.close() });
+      resolve({ url: `http://127.0.0.1:${port}`, repo, get, log, faults, close: () => server.close() });
     });
   });
 }

@@ -1,3 +1,7 @@
+import { Batch } from "./batch.js";
+import { Correction, correction } from "./correction.js";
+import { load } from "cheerio";
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -6,7 +10,11 @@ import { AemClient, AemError } from "./aem.js";
 import type { Config } from "./config.js";
 import { ComponentRegistry, FieldSchema } from "./dialog.js";
 import { PolicyResolver } from "./policy.js";
-import { Builder } from "./build.js";
+import { NodeEditor, nodeChanges } from "./node-edit.js";
+import { Sites, scope, pagePath, relativePath } from "./sites.js";
+import { Visual, shot, widths, captureId } from "./visual.js";
+import { getDeep } from "./plan.js";
+import { Builder, rows } from "./build.js";
 import { FigmaClient, parseFigmaUrl, simplify } from "./figma.js";
 import { extractLegacyPage } from "./legacy.js";
 import { mapPage } from "./migrate.js";
@@ -14,25 +22,10 @@ import { nodeName, resourceTypes, trimJcr } from "./jcr.js";
 
 const MAX_CHARS = 90_000;
 
-function ok(data: unknown) {
-  let text = typeof data === "string" ? data : JSON.stringify(data, null, 1);
-  if (text.length > MAX_CHARS) text = text.slice(0, MAX_CHARS) + `\n…[truncated ${text.length - MAX_CHARS} chars — narrow the request]`;
-  return { content: [{ type: "text" as const, text }] };
-}
 function fail(e: unknown) {
   const msg = e instanceof AemError ? `${e.message}${e.body ? `\n${e.body}` : ""}` : e instanceof Error ? e.message : String(e);
   return { content: [{ type: "text" as const, text: `ERROR: ${msg}` }], isError: true };
 }
-function wrap<A>(fn: (args: A) => Promise<unknown>) {
-  return async (args: A) => {
-    try {
-      return ok(await fn(args));
-    } catch (e) {
-      return fail(e);
-    }
-  };
-}
-
 const instanceArg = z.enum(["target", "source"]).default("target").describe("'target' = the AEM 6.5 author you build in; 'source' = an older AEM to migrate from (read-only, AEM_SOURCE_URL)");
 const dryRunArg = z.boolean().default(true).describe("Default true: validate and report only. Pass false to write, after the dry run is clean and the change is in the user's scope.");
 const taskArg = z.string().default("default").describe("Task id; receipts and evidence are stored under <AEM_TASK_DIR>/<task>/");
@@ -62,6 +55,10 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   const registry = new ComponentRegistry(target);
   const policies = new PolicyResolver(target);
   const builder = new Builder(target, registry, policies, cfg.taskDir, cfg.limits);
+  const editor = new NodeEditor(new AemClient(cfg.target, { allowedRoots: cfg.nodeRoots }), builder, () => {
+    registry.clear();
+    policies.clear();
+  });
   const figma = new FigmaClient(cfg.figmaToken);
   const pick = (i: "target" | "source") => {
     if (i === "source") {
@@ -70,6 +67,203 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     }
     return target;
   };
+
+  // Keep large results local to this server so fetching the rest never repeats a write.
+  const results = new Map<string, string>();
+  const chunkSize = 32_000;
+  function chunk(resultId: string, offset: number) {
+    const text = results.get(resultId);
+    if (!text) throw new Error("Result expired. For writes inspect the page and receipts before retrying.");
+    if (offset >= text.length) throw new Error("Offset is beyond the end of this result.");
+    const end = offset + chunkSize;
+    return {
+      resultId, offset, totalChars: text.length, chunk: text.slice(offset, end),
+      nextOffset: end < text.length ? end : null,
+      instructions: "Call aem_read_result with resultId and nextOffset as offset until null. Concatenate chunks in order.",
+    };
+  }
+
+  function wrap<A>(fn: (args: A) => Promise<unknown>, allowChunking = true) {
+    return async (args: A) => {
+      try {
+        const data = await fn(args);
+        let text = typeof data === "string" ? data : JSON.stringify(data, null, 1);
+        if (allowChunking && text.length > MAX_CHARS) {
+          const resultId = randomUUID();
+          if (results.size >= 4) results.delete(results.keys().next().value!);
+          results.set(resultId, text);
+          text = JSON.stringify(chunk(resultId, 0));
+        }
+        return { content: [{ type: "text" as const, text }] };
+      } catch (e) {
+        return fail(e);
+      }
+    };
+  }
+
+  server.registerTool(
+    "aem_read_result",
+    {
+      title: "Continue a large tool result",
+      description: "Read the next chunk of one of the last four large results in this session without repeating the original action.",
+      inputSchema: { resultId: z.string(), offset: z.number().int().nonnegative() },
+    },
+    wrap(async ({ resultId, offset }: { resultId: string; offset: number }) => chunk(resultId, offset), false)
+  );
+
+  server.registerTool(
+    "aem_get_node",
+    {
+      title: "Inspect an existing target node",
+      description: "Read direct properties and child names for an exact JCR path, including policies and DAM metadata.",
+      inputSchema: { path: z.string() },
+    },
+    wrap(async ({ path }: { path: string }) => editor.inspect(path))
+  );
+
+  server.registerTool(
+    "aem_edit_node",
+    {
+      title: "Preview or apply direct property changes",
+      description: "Edit an existing node under AEM_NODE_ROOTS. Use only on the exact path requested. Show the diff and shared impact. Apply the same task, path and set with dryRun:false and the one-use previewId within ten minutes. Use string arrays for multi-value properties. No child edits or deletions.",
+      inputSchema: {
+        path: z.string(), task: taskArg, set: nodeChanges, dryRun: dryRunArg, previewId: z.string().optional(),
+      },
+    },
+    wrap(async (args: Parameters<NodeEditor["edit"]>[0]) => {
+      if (!cfg.nodeRoots.some((root) => args.path === root || args.path.startsWith(root + "/"))) {
+        throw new AemError("Direct edits require a path inside AEM_NODE_ROOTS (Direct node edit paths).");
+      }
+      return editor.edit(args);
+    })
+  );
+
+  const visual = new Visual(target, join(cfg.taskDir, "captures"));
+  const sites = new Sites(target, policies, registry, builder, cfg.taskDir, visual);
+  const section = { page: pagePath, section: relativePath };
+  const writeOptions = { task: taskArg, dryRun: dryRunArg };
+
+  server.registerTool("aem_discover_site", {
+    description: "Inspect an approved siteRoot and representative page. Get same-site page candidates, template, policies, authored patterns and DAM folders.",
+    inputSchema: { ...scope, widths: z.array(shot.width).max(4).default([1440, 390]).describe("Discover computed brand conventions. Use [] for repository only."), limit: z.number().int().min(1).max(100).default(20) },
+  }, wrap((args: Parameters<Sites["discover"]>[0]) => sites.discover(args)));
+
+  server.registerTool("aem_learn_patterns", {
+    description: "Index approved references under siteRoot using the page template. Defaults to the page itself. Optionally pair authored section paths with rendered CSS selectors and widths to remember screenshots and computed styles.",
+    inputSchema: { ...scope, references: z.array(pagePath).max(20).default([]),
+      samples: z.array(z.object({ ...section, selector: z.string().min(1), width: shot.width })).max(10).default([]) },
+  }, wrap((args: Parameters<Sites["learn"]>[0]) => sites.learn(args)));
+
+  const previewFrame = async (url: string, nodeId?: string, scale = 1) => {
+    const parsed = parseFigmaUrl(url);
+    const id = nodeId ?? parsed.nodeId;
+    if (!id) throw new Error("Choose a frame or section with nodeId or a node-id URL.");
+    const images = await figma.imageUrls(parsed.fileKey, [id], "png", scale);
+    if (!images[id]) throw new Error(`Figma could not render ${id}. Choose a visible section.`);
+    const { data } = await figma.download(images[id]);
+    if (data.length > 4_000_000) throw new Error("Preview exceeds 4 MB. Choose a smaller section or lower scale.");
+    if (!Buffer.from(data.subarray(0, 8)).equals(Buffer.from("89504e470d0a1a0a", "hex"))) throw new Error("Figma returned an invalid PNG.");
+    return { data, captureId: visual.save(data) };
+  };
+
+  server.registerTool("aem_find_similar", {
+    description: "Find learned sections by keywords from a mockup, component names, child types, headings and styles within this site's template and policy profile. Supply figmaUrl or reference capture ID to rank visual samples by pixel difference.",
+    inputSchema: { ...scope, query: z.string().default(""), figmaUrl: z.string().optional(), reference: captureId.optional(), limit: z.number().int().min(1).max(20).default(5) },
+  }, wrap(async (args: Parameters<Sites["find"]>[0] & { figmaUrl?: string }) => {
+    if (args.figmaUrl && args.reference) throw new Error("Choose figmaUrl or reference.");
+    const reference = args.figmaUrl ? (await previewFrame(args.figmaUrl)).captureId : args.reference;
+    return { ...await sites.find({ ...args, reference }), reference };
+  }));
+
+  server.registerTool("aem_clone_section", {
+    description: "Rebuild a same-site reference section (relative to jcr:content) under target page/parent. Overrides apply to root dialog fields. Review the dry-run tree, omissions, links and assets. Apply the same request within ten minutes. Copies dialog fields, component children and standard responsive grid settings.",
+    inputSchema: { ...scope, ...writeOptions, reference: pagePath, section: relativePath, parent: relativePath,
+      fields: z.record(z.string(), z.unknown()).default({}) },
+  }, wrap((args: Parameters<Sites["clone"]>[0]) => sites.clone(args)));
+
+  server.registerTool("aem_render", {
+    description: "Capture a page or CSS section at viewport widths in Chrome. Returns PNGs, capture IDs and computed layout metrics. Choose a unique selector.",
+    inputSchema: { page: pagePath, selector: shot.selector, widths, summaryOnly: z.boolean().default(false).describe("Return only capture IDs and wrapper metrics without PNG payloads.") },
+  }, async ({ page, selector, widths, summaryOnly }) => {
+    try {
+      return await visual.browser(page, async open => {
+        const images = [];
+        const reports = [];
+        for (const width of widths) {
+          const tab = await open(width);
+          const { data, ...report } = await visual.capture(tab, selector);
+          await tab.close();
+          reports.push({ ...report, metrics: summaryOnly ? report.metrics.slice(0, 1) : report.metrics, captureId: visual.save(data) });
+          if (summaryOnly) continue;
+          images.push({ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") });
+        }
+        return { content: [{ type: "text" as const, text: JSON.stringify(reports) }, ...images] };
+      });
+    } catch (error) { return fail(error); }
+  });
+
+  server.registerTool("aem_compare_visual", {
+    description: "Compare two same-scale PNG capture IDs from figma_preview or aem_render. Lower error is better. Size differences count as mismatches.",
+    inputSchema: { reference: captureId, actual: captureId },
+  }, wrap(async ({ reference, actual }: { reference: string; actual: string }) => visual.compare(reference, actual)));
+
+  server.registerTool("aem_inspect_styles", {
+    description: "Resolve current style IDs for an authored section relative to jcr:content. Supply its CSS selector to measure actual computed styles.",
+    inputSchema: { ...section, selector: z.string().optional(), width: shot.width },
+  }, wrap(async ({ page, section, selector, width }: { page: string; section: string; selector?: string; width: number }) => {
+    const detail = await sites.describe(page, section);
+    if (!selector) return detail;
+    const { metrics } = await visual.browser(page, async open => visual.capture(await open(width), selector));
+    return { ...detail, metrics };
+  }));
+
+  server.registerTool("aem_snapshot", {
+    description: "Save a local before-image of an existing authored component. Supply its snapshotId with the subsequent update receipt to verify the rollback baseline.",
+    inputSchema: { ...section, task: taskArg },
+  }, wrap(async ({ page, section, task }: { page: string; section: string; task: string }) => {
+    const path = page + "/jcr:content/" + section;
+    const snapshot = trimJcr(await target.getJson(path, "infinity"));
+    const receipt = builder.newReceipt("snapshot", task, page);
+    receipt.nodes.push({ path, snapshot, intended: {}, status: "unknown" });
+    receipt.readback.ok = true;
+    return { snapshotId: receipt.id, file: builder.saveReceipt(receipt), path };
+  }));
+
+  server.registerTool("aem_rollback", {
+    description: "Undo a build or verified component update by receipt. Optionally check a single component snapshot. Changed values are skipped. Preview first.",
+    inputSchema: { ...writeOptions, receiptId: z.string(), snapshotId: z.string().optional() },
+  }, wrap(async (args: { task: string; dryRun: boolean; receiptId: string; snapshotId?: string }) => {
+    const receipt = builder.loadReceipt(args.task, args.receiptId);
+    if (receipt.target !== target.cfg.url) throw new Error("Receipt belongs to a different instance.");
+    if (receipt.kind === "build") return builder.remove(args.task, receipt.id, args.dryRun);
+    if (receipt.kind !== "update" || !receipt.readback.ok || !receipt.updates) throw new Error("Need a verified update or build receipt.");
+    const snapshot = args.snapshotId ? builder.loadReceipt(args.task, args.snapshotId) : undefined;
+    const changes = receipt.updates.map(entry => {
+      const set: Record<string, { expected: unknown; value: unknown }> = {};
+      let styles;
+      if (snapshot && (snapshot.kind !== "snapshot" || snapshot.target !== receipt.target || snapshot.nodes[0].path !== entry.path)) {
+        throw new Error("Snapshot belongs to another component.");
+      }
+      for (const [key, expected] of Object.entries(entry.after)) {
+        const value = entry.before[key] ?? null;
+        if (snapshot) {
+          const raw = getDeep(snapshot.nodes[0].snapshot, key);
+          const original = key === "cq:styleIds" ? [raw ?? []].flat() : raw && typeof raw === "object" && !Array.isArray(raw) ? rows(raw) : raw ?? null;
+          if (JSON.stringify(original) !== JSON.stringify(value)) throw new Error("Snapshot differs from the pre-update value.");
+        }
+        if (key === "cq:styleIds") styles = { expected: expected as string[], value: value as string[] };
+        else set[key] = { expected, value };
+      }
+      return { path: entry.path, set, styles };
+    });
+    return builder.update(receipt.page, changes, args);
+  }));
+
+  const corrector = new Correction(visual, sites, policies, builder);
+  server.registerTool("aem_auto_correct", {
+    description: "Trial policy styles on a unique wrapper. Include matching otherViews for responsive layouts. Preview first. Apply the same request within ten minutes with approvedStyles set to best.ids. Rechecks each saved view.",
+    inputSchema: { ...correction.shape, ...writeOptions },
+  }, wrap((args: Parameters<Correction["run"]>[0]) => corrector.run(args)));
 
   // ------------------------------------------------------------------ discovery
 
@@ -95,10 +289,13 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         source: await check(source),
         figma: cfg.figmaToken ? "REST token set" : "no FIGMA_TOKEN (use the browser Figma workflow)",
         certificates: tlsStatus,
-        writableRoots: cfg.allowedRoots.length ? cfg.allowedRoots : "NONE — writes disabled until AEM_ALLOWED_ROOTS is set",
+        browser: visual.executablePath() ?? "Set AEM_CHROME_PATH or use an available external browser for visual checks.",
+        recipesAvailable: Boolean(cfg.recipesDir),
+        writableRoots: cfg.allowedRoots.length ? cfg.allowedRoots : "NONE — standard authoring disabled until AEM_ALLOWED_ROOTS is set",
         uploads: cfg.allowUploads,
         publish: cfg.allowPublish,
-        policyWrites: "not available in this server (use policy.js with explicit authorization)",
+        nodeRoots: cfg.nodeRoots,
+        policyWrites: cfg.nodeRoots.length ? "aem_edit_node within nodeRoots only" : "Set AEM_NODE_ROOTS to enable direct edits",
         taskDir: cfg.taskDir,
         recipes: cfg.recipesDir ?? "none (set AEM_RECIPES_DIR)",
         limits: cfg.limits,
@@ -113,7 +310,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       description:
         "Discover a page's capabilities before planning: its template, every layout container with the components its policy allows, each component's deployed dialog fields, and the style options that apply in each container (the same component can have different styles in different containers). Lists are shared by reference: a container names an allowedSet and, per component, a stylePolicy. Field notation: name:widget, '!' required, '!?' required only in some dialog states, [options], '~' options may be narrowed by the policy, {multifield subfields}.",
       inputSchema: {
-        page: z.string().describe("e.g. /content/travelguard/us/en/sample"),
+        page: z.string().describe("e.g. /content/example/us/en/sample"),
         includeFields: z.boolean().default(true),
         includeStyles: z.boolean().default(true),
         refresh: z.boolean().default(false).describe("Forget cached dialogs, components and policies first (after a deployment)"),
@@ -160,7 +357,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
                 }
                 if (!components[art]) {
                   const e: any = { title: info.title, group: info.group, container: info.isContainer || undefined };
-                  if (["accordion", "tabs", "carousel"].some((n) => info.chain.some((x) => x.startsWith(`core/wcm/components/${n}/`)))) e.panels = "children must be Containers with panelTitle";
+                  if (["accordion", "tabs", "carousel"].some((n) => info.chain.some((x) => x.startsWith(`core/wcm/components/${n}/`)))) e.panels = "check the panel policy for allowed items; use Containers when unmapped and supply panelTitle";
                   if (includeFields) e.fields = (await registry.fields(art)).map(sig);
                   components[art] = e;
                 }
@@ -198,20 +395,23 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "Component details",
       description:
-        "Full dialog schema for one component (labels, options, multifield subfields, tabs, conditional and policy-driven fields), its super-type chain, and one real usage from existing content. With a page: the policy, styles and settings that apply in the given container, plus every other container where the template maps a different policy for it.",
+        "Full dialog schema for one component (labels, options, multifield subfields, tabs, conditional and policy-driven fields), its super-type chain, and real usages. Set exampleRoot to the relevant brand or reference page and exampleLimit for several variants. With a page: the policy, styles and settings that apply in the given container, plus every other container where the template maps a different policy for it.",
       inputSchema: {
         resourceType: z.string(),
         page: z.string().optional().describe("Page whose template policies to read"),
         container: z.string().optional().describe("Container relative to jcr:content, e.g. 'root/container'. Without it, every mapping in the template is listed."),
         includeExample: z.boolean().default(true),
+        exampleRoot: z.string().regex(/^\/content(?:\/[^/]+)*$/).optional().describe("Defaults to the supplied page, or /content without a page."),
+        exampleLimit: z.number().int().min(1).max(5).default(1),
       },
     },
-    wrap(async ({ resourceType, page, container, includeExample }: { resourceType: string; page?: string; container?: string; includeExample: boolean }) => {
+    wrap(async ({ resourceType, page, container, includeExample, exampleRoot, exampleLimit }: { resourceType: string; page?: string; container?: string; includeExample: boolean; exampleRoot?: string; exampleLimit: number }) => {
       const info = await registry.component(resourceType);
       if (!info) throw new AemError(`Component not deployed: ${resourceType}`);
       const out: any = { ...info, fields: await registry.fields(resourceType) };
       if (page) {
         const ctx = await policies.pageContext(page);
+        exampleRoot ??= ctx.page;
         const describe = async (rel: string) => {
           const pol = await policies.policyFor(ctx, `${rel}/__new__`, info.resourceType);
           if (!pol) return { container: rel, policy: null };
@@ -223,9 +423,27 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         else out.policies = await Promise.all((await policies.mappingsFor(ctx, info.resourceType)).map((m) => describe(m.container)));
       }
       if (includeExample) {
-        const q = await target.queryBuilder({ path: "/content", property: "sling:resourceType", "property.value": info.resourceType, "p.limit": "1" });
-        const hit = q.hits?.[0]?.path;
-        out.example = hit ? { path: hit, content: trimJcr(await target.getJson(hit, "infinity")) } : "no existing usage under /content";
+        exampleRoot ??= "/content";
+        try {
+          const q = await target.queryBuilder({
+            path: exampleRoot, property: "sling:resourceType", "property.value": info.resourceType, "p.limit": String(exampleLimit),
+          });
+          const examples = [];
+          for (const hit of q.hits ?? []) {
+            const path = hit.path ?? hit["jcr:path"];
+            if (!path) continue;
+            try {
+              const content = trimJcr(await target.getJson(path, "infinity"));
+              examples.push({ path, content });
+            } catch (error) {
+              examples.push({ path, error: String(error) });
+            }
+          }
+          out.example = examples[0] ?? `no existing usage under ${exampleRoot}`;
+          if (exampleLimit > 1) out.examples = examples;
+        } catch (error) {
+          out.example = { error: String(error) };
+        }
       }
       return out;
     })
@@ -236,7 +454,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "List page templates",
       description: "List editable templates under a /conf root (with status). Use a template path in aem_create_page.",
-      inputSchema: { confRoot: z.string().describe("e.g. /conf/travelguard") },
+      inputSchema: { confRoot: z.string().describe("e.g. /conf/example") },
     },
     wrap(async ({ confRoot }: { confRoot: string }) => {
       const tpl = await target.getJson(`${confRoot}/settings/wcm/templates`, 3);
@@ -296,7 +514,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       title: "Find existing DAM assets",
       description: "Search DAM folders for existing assets (path, format, dimensions). Prefer existing brand assets over uploads.",
       inputSchema: {
-        roots: z.array(z.string()).min(1).describe("e.g. ['/content/dam/travelguard']"),
+        roots: z.array(z.string()).min(1).describe("e.g. ['/content/dam/example']"),
         text: z.string().optional().describe("Full-text / file-name search"),
         mimePrefix: z.string().optional().describe("e.g. 'image/'"),
         limit: z.number().int().min(1).max(200).default(40),
@@ -349,10 +567,10 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "Component and brand recipes",
       description: "Read the team's authoring recipes (AEM_RECIPES_DIR). Without names, lists them with the index. Recipes are knowledge aids; live inventory and policies decide what is supported.",
-      inputSchema: { names: z.array(z.string()).optional().describe("Relative file names, e.g. ['components.md', 'brands/travelguard.md']") },
+      inputSchema: { names: z.array(z.string()).optional().describe("Relative file names, e.g. ['components.md', 'brands/example.md']") },
     },
     wrap(async ({ names }: { names?: string[] }) => {
-      if (!cfg.recipesDir) throw new Error("AEM_RECIPES_DIR is not set.");
+      if (!cfg.recipesDir) return { recipes: [], guidance: "Use aem_inventory and approved same-site references. Local recipes are optional." };
       const dir = cfg.recipesDir;
       const all: string[] = [];
       const walk = (d: string) => {
@@ -415,6 +633,20 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       })
       .passthrough()
   );
+
+  const batch = new Batch(target, builder, policies, join(cfg.taskDir, "jobs"));
+  server.registerTool("aem_build_pages", {
+    description: "Preview up to 20 existing pages together. Use the returned jobId alone to inspect or resume, with dryRun:false to apply. Stops on errors. Completed pages are verified and skipped.",
+    inputSchema: {
+      plans: z.array(z.object({ page: pagePath, parent: relativePath, template: z.string().optional(),
+        position: z.string().optional(), components: z.array(planComponent).min(1) })).min(1).max(20).optional(),
+      jobId: z.string().uuid().optional(), ...writeOptions,
+    },
+  }, wrap(async (args: { plans?: import("./plan.js").BuildPlan[]; task: string; jobId?: string; dryRun: boolean }) => {
+    if (args.jobId && !args.plans) return batch.resume(args.jobId, args.dryRun);
+    if (!args.jobId && args.plans && args.dryRun) return batch.preview(args.task, args.plans);
+    throw new Error("Preview with plans first. Supply only jobId to resume.");
+  }));
 
   server.registerTool(
     "aem_build",
@@ -490,6 +722,30 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   );
 
   server.registerTool(
+    "aem_rendered_section",
+    {
+      title: "Inspect the HTML AEM serves for a section",
+      description: "Read a reference or target page with author chrome disabled. Select a section by CSS selector to see actual wrapper classes, headings, links and image sources. HTML only. Check computed layout and JS in a browser.",
+      inputSchema: {
+        path: z.string().startsWith("/content/"), instance: instanceArg,
+        selector: z.string().min(1).default("body"), index: z.number().int().nonnegative().default(0),
+      },
+    },
+    wrap(async ({ path, instance, selector, index }: { path: string; instance: "target" | "source"; selector: string; index: number }) => {
+      const client = pick(instance);
+      const page = path.replace(/\.html$/, "") + ".html";
+      const { status, text } = await client.getText(page, "wcmmode=disabled");
+      if (status !== 200) throw new AemError(`Page returned HTTP ${status}`);
+      const $ = load(text);
+      $("script,style,noscript,template").remove();
+      $("input").removeAttr("value");
+      const matches = $(selector);
+      if (index >= matches.length) throw new AemError(`Found ${matches.length} matches for ${selector}. Choose a matching selector and zero-based index.`);
+      return { previewUrl: client.url(page, "wcmmode=disabled"), selector, index, matches: matches.length, html: $.html(matches.eq(index)) };
+    })
+  );
+
+  server.registerTool(
     "aem_check_page",
     {
       title: "Server-side render check",
@@ -501,7 +757,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       const p = path.replace(/\.html$/, "");
       const { status, text } = await c.getText(`${p}.html`, "wcmmode=disabled");
       const errors = [...text.matchAll(/(Error (?:during include|while processing)[^<]{0,200}|[a-zA-Z.]+(?:Exception|Error):[^<]{0,200})/g)].map((m) => m[1].trim());
-      return { status, title: text.match(/<title>([\s\S]*?)<\/title>/i)?.[1]?.trim(), bytes: text.length, errors: [...new Set(errors)].slice(0, 20), previewUrl: `${c.cfg.url}${p}.html?wcmmode=disabled` };
+      return { status, ok: status >= 200 && status < 300 && !errors.length, title: text.match(/<title>([\s\S]*?)<\/title>/i)?.[1]?.trim(), bytes: Buffer.byteLength(text), errors: [...new Set(errors)].slice(0, 20), previewUrl: `${c.cfg.url}${p}.html?wcmmode=disabled` };
     })
   );
 
@@ -550,11 +806,28 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   // ------------------------------------------------------------------ figma (REST)
 
   server.registerTool(
+    "figma_preview",
+    {
+      title: "View the rendered Figma frame or section",
+      description: "Return a PNG directly to the agent for visual comparison. Use a section node ID for large designs. Requires FIGMA_TOKEN.",
+      inputSchema: { url: z.string(), nodeId: z.string().optional(), scale: z.number().min(0.1).max(2).default(1) },
+    },
+    async ({ url, nodeId, scale }) => {
+      try {
+        const { data, captureId } = await previewFrame(url, nodeId, scale);
+        return { content: [{ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") }, { type: "text" as const, text: JSON.stringify({ captureId, scale }) }] };
+      } catch (error) {
+        return fail(error);
+      }
+    }
+  );
+
+  server.registerTool(
     "figma_get_design",
     {
       title: "Read a Figma frame (REST)",
       description:
-        "Read a Figma node through the REST API as a compact tree: instances with variant props, text and typography, auto-layout gaps/padding, fills, strokes, radii, sizes. Without node-id lists pages and top-level frames. Headless complement to the browser figma.js workflow (which also resolves bound variables).",
+        "Read a Figma node through the REST API as a compact tree: instances with variant props, text and typography, parent-relative x/y offsets, sizing, auto-layout alignment, gaps/padding, fills, strokes, radii, sizes. Without node-id lists pages and top-level frames. Headless complement to the browser figma.js workflow (which also resolves bound variables).",
       inputSchema: { url: z.string(), nodeId: z.string().optional(), maxDepth: z.number().int().min(1).max(20).default(10), task: taskArg.optional() },
     },
     wrap(async ({ url, nodeId, maxDepth, task }: { url: string; nodeId?: string; maxDepth: number; task?: string }) => {

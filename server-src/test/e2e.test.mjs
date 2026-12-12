@@ -20,15 +20,20 @@ async function call(name, args = {}) {
   return JSON.parse(text);
 }
 
+const taskDir = mkdtempSync(join(tmpdir(), "aem-mcp-"));
 before(async () => {
   aem = await startMockAem();
+  await connect();
+});
+async function connect() {
   client = new Client({ name: "test", version: "1" });
   await client.connect(
     new StdioClientTransport({
       command: process.execPath,
-      args: [process.env.AEM_MCP_SERVER ?? new URL("../dist/index.js", import.meta.url).pathname],
+      args: ["--import", new URL("./mock-figma.mjs", import.meta.url).href, process.env.AEM_MCP_SERVER ?? new URL("../dist/index.js", import.meta.url).pathname],
       env: {
         ...process.env,
+        FIGMA_TOKEN: "fixture",
         AEM_URL: aem.url,
         AEM_USER: "agent",
         AEM_PASSWORD: "pw",
@@ -36,13 +41,14 @@ before(async () => {
         AEM_SOURCE_USER: "agent",
         AEM_SOURCE_PASSWORD: "pw",
         AEM_ALLOWED_ROOTS: "/content/tg,/content/dam/tg",
+        AEM_NODE_ROOTS: "/conf/tg/settings/wcm/policies/tg,/content/dam/tg/hero.jpg/jcr:content/metadata,/content/tg/us/en/sample/jcr:content",
         AEM_ALLOW_UPLOADS: "true",
-        AEM_TASK_DIR: mkdtempSync(join(tmpdir(), "aem-mcp-")),
+        AEM_TASK_DIR: taskDir,
       },
       stderr: "ignore",
     })
   );
-});
+}
 after(async () => {
   await client?.close();
   aem?.close();
@@ -241,4 +247,360 @@ test("legacy_fetch_page outlines a non-AEM page", async () => {
   assert.equal(r.blocks[2].children[0].src, `http://127.0.0.1:${new URL(url).port}/img/a.jpg`);
   assert.equal(r.blocks[3].kind, "list");
   assert.ok(!JSON.stringify(r).includes("menu"));
+});
+
+test("large migration maps retain full rich text and responsive layout across chunks", async () => {
+  const par = aem.get("/content/legacy/old/jcr:content/par");
+  const text = "<p>" + "A long paragraph 🏝️ ".repeat(6000) + "</p>";
+  const responsive = { mobile: { width: "12" }, desktop: { width: "6" } };
+  par.longcopy = { "sling:resourceType": "tg/components/text", text, textIsRich: "true", "cq:responsive": responsive };
+  try {
+    let part = await call("aem_map_page", { path: "/content/legacy/old", instance: "source" });
+    assert.ok(part.nextOffset > 0);
+    let json = part.chunk;
+    while (part.nextOffset !== null) {
+      part = await call("aem_read_result", { resultId: part.resultId, offset: part.nextOffset });
+      assert.equal(part.offset, json.length);
+      json += part.chunk;
+    }
+    const copy = JSON.parse(json).components.find((c) => c.path === "par/longcopy");
+    assert.equal(copy.props.text, text);
+    assert.equal(copy.props.textIsRich, "true");
+    assert.deepEqual(copy.props["cq:responsive"], responsive);
+  } finally {
+    delete par.longcopy;
+  }
+});
+
+test("build reports misplaced single components and retains receipts if order verification fails", async () => {
+  for (const mode of ["ignoreOrder", "failReadback"]) {
+    aem.faults[mode] = true;
+    try {
+      const result = await call("aem_build", {
+        page: PAGE, parent: "root/container", position: "first", task: mode, dryRun: false,
+        components: [{ type: "title", name: mode.toLowerCase(), title: "Position check" }],
+      });
+      assert.equal(result.readback?.ok, false, JSON.stringify(result));
+      assert.match(result.readback.mismatches.join(), mode === "ignoreOrder" ? /expected order/ : /could not verify order/);
+      assert.ok(result.receipt.id);
+      assert.equal((await call("aem_receipts", { task: mode })).length, 1);
+    } finally {
+      delete aem.faults[mode];
+    }
+  }
+});
+
+test("Figma nested layouts carry parent-relative geometry, sizing and alignment", async () => {
+  const { simplify } = await import("../dist/figma.js");
+  const frame = simplify({
+    type: "FRAME", absoluteBoundingBox: { x: -500, y: 100, width: 900, height: 400 },
+    layoutMode: "HORIZONTAL", primaryAxisAlignItems: "SPACE_BETWEEN", counterAxisAlignItems: "CENTER",
+    children: [{
+      type: "FRAME", absoluteBoundingBox: { x: -470, y: 130, width: 200, height: 300 },
+      layoutSizingHorizontal: "FILL",
+      children: [{ type: "RECTANGLE", absoluteBoundingBox: { x: -450, y: 140, width: 160, height: 90 },
+        fills: [{ type: "IMAGE", imageRef: "hero", scaleMode: "FIT" }] }],
+    }],
+  });
+  assert.equal(frame.layout.primaryAlign, "SPACE_BETWEEN");
+  assert.equal(frame.layout.counterAlign, "CENTER");
+  assert.equal(frame.children[0].sizing.horizontal, "FILL");
+  const image = frame.children[0].children[0];
+  assert.deepEqual(image.box, { x: 20, y: 10, w: 160, h: 90 });
+  assert.equal(image.imageScaleMode, "FIT");
+});
+
+test("a rejected build never claims a competing author's node for rollback", async () => {
+  const task = "competing";
+  aem.faults.concurrentChild = "contested";
+  try {
+    const result = await call("aem_build", { page: PAGE, task, dryRun: false, parent: "root/container",
+      components: [{ type: "title", name: "contested", title: "New" }] });
+    assert.equal(result.written, false);
+    assert.deepEqual(result.created, []);
+    const undo = await call("aem_rollback", { task, receiptId: result.receipt.id, dryRun: false });
+    assert.equal(undo.results[0].action, "skip");
+    assert.equal(aem.get(C + "/contested")["jcr:title"], "Other author");
+  } finally {
+    delete aem.faults.concurrentChild;
+  }
+});
+
+test("rollback preserves a section whose children were reordered by an author", async () => {
+  const task = "reordered";
+  const result = await call("aem_build", { page: PAGE, task, dryRun: false, parent: "root/container",
+    components: [{ type: "container", name: "ordered", children: [
+      { type: "title", name: "first", title: "One" }, { type: "title", name: "second", title: "Two" },
+    ] }] });
+  assert.ok(result.readback?.ok, JSON.stringify(result));
+  const parent = aem.get(C + "/ordered");
+  const first = parent.first;
+  delete parent.first;
+  parent.first = first;
+  const undo = await call("aem_rollback", { task, receiptId: result.receipt.id, dryRun: false });
+  assert.equal(undo.results[0].action, "keep");
+  assert.ok(aem.get(C + "/ordered"));
+});
+
+test("policy edits require an exact single-use preview and refresh cached inventory", async () => {
+  const path = "/conf/tg/settings/wcm/policies/tg/components/container/policy_main";
+  const args = { path, task: "policy", set: { components: ["/apps/tg/components/title"] } };
+  const current = await call("aem_get_node", { path });
+  assert.deepEqual(current.properties.components, ["group:TG Content"]);
+  const preview = await call("aem_edit_node", args);
+  assert.deepEqual(preview.before.components, current.properties.components);
+  assert.equal(preview.dryRun, true);
+  assert.match(preview.warning, /Shared/);
+  const write = { ...args, previewId: preview.previewId, dryRun: false };
+  for (const override of [{ previewId: undefined }, { task: "other" }, { set: { components: ["different"] } }, { path: path.replace("main", "nested") }]) {
+    assert.match((await call("aem_edit_node", { ...write, ...override })).error, /preview/);
+  }
+  assert.deepEqual(aem.get(path).components, current.properties.components);
+  const applied = await call("aem_edit_node", write);
+  assert.equal(applied.readback?.ok, true, JSON.stringify(applied));
+  assert.ok(applied.receipt.id);
+  assert.match((await call("aem_edit_node", write)).error, /preview/);
+  const inventory = await call("aem_inventory", { page: PAGE });
+  const main = inventory.containers.find((c) => c.rel === "root/container");
+  assert.deepEqual(inventory.allowedSets[main.allowedSet], ["tg/components/title"]);
+});
+
+test("direct edits refuse unsafe fields, changed values and paths outside the configured scope", async () => {
+  const path = "/content/dam/tg/hero.jpg/jcr:content/metadata";
+  const args = { path, set: { "dc:title": "New title" } };
+  for (const field of ["../child", "foo@Delete", ":operation", "jcr:primaryType", "rep:policy", "sling:resourceType"]) {
+    assert.ok((await call("aem_edit_node", { path, set: { [field]: "x" } })).error);
+  }
+  for (const other of [path + "2", path + "/../other", path + "/%2e%2e", "/content/tg/us/en"]) {
+    assert.ok((await call("aem_edit_node", { ...args, path: other })).error);
+  }
+  const preview = await call("aem_edit_node", args);
+  aem.get(path)["dc:title"] = "Another author";
+  const write = await call("aem_edit_node", { ...args, previewId: preview.previewId, dryRun: false });
+  assert.match(write.error, /changed/);
+  assert.equal(aem.get(path)["dc:title"], "Another author");
+  const fresh = await call("aem_edit_node", args);
+  const applied = await call("aem_edit_node", { ...args, previewId: fresh.previewId, dryRun: false });
+  assert.equal(applied.readback.ok, true);
+  assert.equal(aem.get(path)["dc:title"], "New title");
+});
+
+test("figma_preview returns a native MCP image for the URL's frame", async () => {
+  const result = await client.callTool({ name: "figma_preview", arguments: { url: "https://www.figma.com/design/example/Page?node-id=1-2" } });
+  const image = result.content[0];
+  assert.equal(image.type, "image", image.text);
+  assert.equal(image.mimeType, "image/png");
+  assert.equal(Buffer.from(image.data, "base64").readUInt32BE(16), 1);
+});
+
+test("component examples use the requested page and retain single-example compatibility", async () => {
+  const args = { resourceType: "tg/components/title", exampleRoot: PAGE, exampleLimit: 2 };
+  const details = await call("aem_get_component", args);
+  assert.equal(details.examples.length, 2);
+  assert.deepEqual(details.example, details.examples[0]);
+  for (const example of details.examples) assert.ok(example.path.startsWith(C + "/"));
+  const empty = await call("aem_get_component", { ...args, exampleRoot: "/content/other" });
+  assert.deepEqual(empty.examples, []);
+  const scoped = await call("aem_get_component", { resourceType: args.resourceType, page: "/content/other", exampleLimit: 2 });
+  assert.deepEqual(scoped.examples, []);
+  assert.ok(empty.fields.length);
+});
+
+test("rendered sections expose wrapper classes and exclude scripts and form values", async () => {
+  const page = aem.get(PAGE);
+  page.testHtml = '<main><section>First</section><section class="hero"><h1>Travel</h1><script>hidden()</script><input value="secret"></section></main>';
+  try {
+    const args = { path: PAGE, selector: "main section", index: 1 };
+    const result = await call("aem_rendered_section", args);
+    assert.equal(result.matches, 2);
+    assert.match(result.html, /class="hero"/);
+    assert.match(result.html, /Travel/);
+    assert.doesNotMatch(result.html, /hidden|secret|First/);
+    assert.match((await call("aem_rendered_section", { ...args, index: 2 })).error, /2 matches/);
+  } finally {
+    delete page.testHtml;
+  }
+});
+
+test("profiles isolate roots and invalidate learned matches after policy changes", async () => {
+  const scope = { siteRoot: "/content/tg", page: PAGE };
+  const site = await call("aem_discover_site", scope);
+  assert.ok(site.pages?.includes(PAGE), JSON.stringify(site));
+  const learned = await call("aem_learn_patterns", scope);
+  assert.ok(learned.learned);
+  const query = { ...scope, query: "title" };
+  assert.ok((await call("aem_find_similar", query)).matches.length);
+  aem.repo.content.partner = structuredClone(aem.repo.content.tg);
+  const partner = { siteRoot: "/content/partner", page: PAGE.replace("/tg/", "/partner/") };
+  assert.deepEqual((await call("aem_find_similar", { ...partner, query: "title" })).matches, []);
+  assert.match((await call("aem_learn_patterns", { ...partner, references: [PAGE] })).error, /outside/);
+  const policy = aem.get("/conf/tg/settings/wcm/policies/tg/components/title/policy_title");
+  policy["jcr:title"] = "New policy";
+  assert.deepEqual((await call("aem_find_similar", query)).matches, []);
+  const clone = await call("aem_clone_section", { ...scope, reference: PAGE, section: "root/container/kicker", parent: "root/container", fields: { "jcr:title": "Adapted" } });
+  assert.equal(clone.valid, true, JSON.stringify(clone));
+  assert.equal(clone.tree[0].tree["jcr:title"], "Adapted");
+});
+
+test("cloning warns on unsupported layout and refuses stale or repeated writes", async () => {
+  const section = "root/container/kicker";
+  const source = aem.get(C + "/kicker");
+  source["cq:responsive"] = { mobile: { width: 12, offset: 0, behavior: "none", custom: "omitted" }, default: { width: "6" } };
+  const args = { siteRoot: "/content/tg", page: PAGE, reference: PAGE, section, parent: "root/container", task: "clone" };
+  const preview = await call("aem_clone_section", args);
+  assert.match(preview.warnings.join(), /cq:responsive\/mobile\/custom/);
+  assert.equal(preview.tree[0].tree["cq:responsive"].mobile.width, 12);
+  const gridWrite = await call("aem_clone_section", { ...args, dryRun: false });
+  assert.equal(gridWrite.readback?.ok, true, JSON.stringify(gridWrite));
+  const grid = aem.get(gridWrite.created[0])["cq:responsive"];
+  assert.equal(grid.mobile.behavior, "none");
+  assert.equal(grid.mobile.offset, 0);
+  assert.equal(grid.default.width, "6");
+  assert.equal(grid.mobile.custom, undefined);
+  await call("aem_clone_section", args);
+  delete source["cq:responsive"];
+  const write = { ...args, dryRun: false };
+  assert.match((await call("aem_clone_section", write)).error, /stale/);
+  const fresh = await call("aem_clone_section", args);
+  const applied = await call("aem_clone_section", write);
+  assert.equal(applied.readback?.ok, true, JSON.stringify(applied));
+  assert.deepEqual(applied.created, fresh.wouldCreate);
+  assert.match((await call("aem_clone_section", write)).error, /preview/);
+});
+
+test("snapshot and rollback check the baseline and skip subsequent edits", async () => {
+  const task = "restore";
+  const section = "root/container/kicker";
+  const path = C + "/kicker";
+  const snapshot = await call("aem_snapshot", { task, section, page: PAGE });
+  const update = await call("aem_update", { task, page: PAGE, dryRun: false, changes: [{ path, set: { "jcr:title": { expected: "Kicker", value: "Edited" } } }] });
+  const args = { task, receiptId: update.receipt.id, snapshotId: snapshot.snapshotId };
+  assert.equal((await call("aem_rollback", args)).results[0].action, "would update");
+  aem.get(path)["jcr:title"] = "Other author";
+  assert.equal((await call("aem_rollback", { ...args, dryRun: false })).results[0].action, "skipped");
+  aem.get(path)["jcr:title"] = "Edited";
+  assert.equal((await call("aem_rollback", { ...args, dryRun: false })).results[0].action, "updated");
+  assert.equal(aem.get(path)["jcr:title"], "Kicker");
+});
+
+test("batch preflights all pages, resumes after a blocked page and never duplicates writes", async () => {
+  const second = PAGE + "-second";
+  aem.get("/content/tg/us/en")["sample-second"] = structuredClone(aem.get(PAGE));
+  const plans = [PAGE, second].map(page => ({ page, parent: "root/container", components: [{ type: "title", name: "batch", title: "Batch" }] }));
+  const blocked = await call("aem_build_pages", { plans: [plans[0], { ...plans[1], components: [{ type: "tg/components/text", text: "Policy" }] }] });
+  assert.equal(blocked.valid, false);
+  assert.match(blocked.pages[1].warnings.join(), /Shared policy proposal/);
+  assert.equal(aem.get(C + "/batch"), undefined);
+  const preview = await call("aem_build_pages", { plans, task: "resume" });
+  assert.ok(preview.jobId, JSON.stringify(preview));
+  const apply = { jobId: preview.jobId, dryRun: false };
+  const parent = aem.get(second + "/jcr:content/root/container");
+  parent.batch = { "jcr:primaryType": "nt:unstructured" };
+  const partial = await call("aem_build_pages", apply);
+  assert.deepEqual(partial.pages.map(p => p.action), ["written","blocked"]);
+  await client.close();
+  await connect();
+  delete parent.batch;
+  const resumed = await call("aem_build_pages", apply);
+  assert.deepEqual(resumed.pages.map(p => p.action), ["verified","written"]);
+  assert.equal(resumed.complete, true);
+  assert.deepEqual((await call("aem_build_pages", apply)).pages.map(p => p.action), ["verified","verified"]);
+  assert.equal((await call("aem_receipts", { task: "resume" })).length, 2);
+  parent.inserted = { "jcr:primaryType": "nt:unstructured" };
+  assert.match((await call("aem_build_pages", apply)).pages[1].error, /order changed/);
+  delete parent.inserted;
+  parent.batch["jcr:title"] = "Another author";
+  assert.equal((await call("aem_build_pages", apply)).complete, false);
+});
+
+test("transient reads retry once after a 503 and failed writes are not repeated", async () => {
+  aem.faults.unavailable = PAGE + "/jcr:content.infinity.json";
+  const start = aem.log.length;
+  const result = await call("aem_get_page", { path: PAGE });
+  assert.equal(result.path, PAGE);
+  assert.equal(aem.log.slice(start).filter(r => r.path === PAGE + "/jcr:content.infinity.json").length, 2);
+  aem.faults.unavailable = C;
+  const plans = [{ page: PAGE, parent: "root/container", components: [{ type: "title", name: "uncertain", title: "Once" }] }];
+  const preview = await call("aem_build_pages", { plans, task: "uncertain" });
+  const apply = { jobId: preview.jobId, dryRun: false };
+  assert.equal((await call("aem_build_pages", apply)).pages[0].action, "inspect");
+  assert.equal((await call("aem_build_pages", apply)).pages[0].action, "blocked");
+  assert.equal(aem.log.slice(start).filter(r => r.method === "POST" && r.path === C).length, 1);
+});
+
+test("Chromium measures responsive sections and trials policy classes before applying", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  const section = "root/container/kicker";
+  const selector = "#hero";
+  Object.defineProperty(page, "testHtml", { configurable: true, get() {
+    const active = aem.get(C + "/kicker")["cq:styleIds"]?.includes("1001");
+    return `<style>body{margin:0}div{height:60px;background:blue}.cmp-title--display,#reference{background:red}
+      @media (max-width: 499px){#reference{background:blue}}</style><div id="reference"></div><div id="hero" class="${active ? "cmp-title--display" : ""}"></div>`;
+  } });
+  try {
+    const rendered = await client.callTool({ name: "aem_render", arguments: { page: PAGE, selector: "#reference", widths: [800,390,600] } });
+    assert.equal(rendered.content[1]?.type, "image", rendered.content[0].text);
+    const reports = JSON.parse(rendered.content[0].text);
+    assert.equal(reports[1].metrics[0].width, 390);
+    assert.equal(reports[1].metrics[0].background, "rgb(0, 0, 255)");
+    const reference = reports[0].captureId;
+    const scope = { page: PAGE, siteRoot: "/content/tg" };
+    const learned = await call("aem_learn_patterns", { ...scope, samples: [{ page: PAGE, section, selector, width: 800 }] });
+    assert.ok(learned.learned, JSON.stringify(learned));
+    const visualMatch = await call("aem_find_similar", { ...scope, reference });
+    assert.equal(visualMatch.matches[0].section, section);
+    assert.ok(visualMatch.matches[0].visualError > 0);
+    const viaFigma = await call("aem_find_similar", { ...scope, figmaUrl: "https://www.figma.com/design/example/Page?node-id=1-2" });
+    assert.ok(viaFigma.reference, JSON.stringify(viaFigma));
+    assert.equal(viaFigma.matches[0].section, section);
+    const site = await call("aem_discover_site", { ...scope, widths: [800,390] });
+    assert.deepEqual(site.conventions.map(c => c.width), [800,390]);
+    assert.match(site.conventions[1].mediaQueries.join(), /499px/);
+    assert.ok(site.conventions[0].surfaces.includes("rgb(255, 0, 0)"));
+    const args = { ...scope, section, selector, width: 800, reference };
+    const unreviewed = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: ["1001"] });
+    assert.match(unreviewed.error, /preview/);
+    const guarded = await call("aem_auto_correct", { ...args, otherViews: [{ width: 390, reference: reports[1].captureId }] });
+    assert.equal(guarded.action, "no improvement", JSON.stringify(guarded));
+    assert.equal(guarded.views[1].baseline.error, 0);
+    args.otherViews = [{ width: 600, reference: reports[2].captureId }];
+    const preview = await call("aem_auto_correct", args);
+    assert.equal(preview.best?.error, 0, JSON.stringify(preview));
+    assert.ok(preview.baseline.error > 0);
+    assert.equal(aem.get(C + "/kicker")["cq:styleIds"], undefined);
+    const applied = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
+    assert.equal(applied.improved, true, JSON.stringify(applied));
+    assert.ok(applied.learnedProfile, JSON.stringify(applied));
+    const learnedMatch = await call("aem_find_similar", { ...scope, reference });
+    assert.equal(learnedMatch.matches[0].visualError, 0);
+    assert.ok(learnedMatch.matches[0].verifiedGain > 0);
+    assert.deepEqual(applied.actualViews.map(v => v.error), [0, 0]);
+    const replay = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
+    assert.match(replay.error, /preview/);
+    const detail = await call("aem_inspect_styles", { page: PAGE, section, selector, width: 800 });
+    assert.equal(detail.metrics[0].background, "rgb(255, 0, 0)");
+    assert.equal((await call("aem_compare_visual", { reference, actual: applied.actual.captureId })).error, 0);
+  } finally {
+    delete page.testHtml;
+  }
+});
+
+test("paired benchmark compares two crops to one Figma frame without writes", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const { benchmark } = await import("./live.mjs");
+  const page = aem.get(PAGE);
+  page.testHtml = '<style>div{width:1px;height:1px}#a{background:black}#b{background:white}</style><div id="a"></div><div id="b"></div>';
+  const start = aem.log.length;
+  try {
+    const [result] = await benchmark(client, [{
+      siteRoot: "/content/tg", views: [{ width: 390, figmaUrl: "https://www.figma.com/design/example/Page?node-id=1-2" }],
+      mcp: { page: PAGE, selector: "#a", seconds: 50, interventions: 1 },
+      independent: { page: PAGE, selector: "#b", seconds: 80, interventions: 3 },
+    }]);
+    assert.equal(result.delta.seconds, -30);
+    assert.equal(result.delta.interventions, -2);
+    assert.equal(result.delta.errors[0].error, -1);
+    assert.ok(aem.log.slice(start).every(r => r.method === "GET"));
+  } finally {
+    delete page.testHtml;
+  }
 });

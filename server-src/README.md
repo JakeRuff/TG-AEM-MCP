@@ -15,7 +15,7 @@ It runs as a standalone server over HTTP to AEM author, so agents can use it wit
 
 It only uses APIs that exist on classic 6.5 service packs: Sling GET/POST (`@TypeHint`, `@Delete`, `:order`), WCMCommand `createPage`, QueryBuilder, the Granite CSRF token, the Assets HTTP API, `/bin/replicate.json` and `/mnt/override` dialog merging.
 
-## Status (0.2.1)
+## Verification
 
 - **Tested against real content, not against a live instance.** The tests run the server against Adobe's real Core Component dialogs and the real WKND templates, policies and pages (`test/fixtures`), served by a mock AEM that follows Sling's limit on deep JSON reads. No AEM 6.5 instance was available, so the items under [Check on your instance first](#check-on-your-instance-first) are still open.
 - 0.2.1 fixes 15 defects found by reviewing 0.2 that way. `node test/probes.mjs <dist/index.js>` reproduces each of them against any build.
@@ -32,8 +32,8 @@ It only uses APIs that exist on classic 6.5 service packs: Sling GET/POST (`@Typ
 | Receipt-based recovery | `aem_remove` | `AEM.remove()` |
 | Legacy map with forms and XFs one level deep | `aem_map_page` | `LEGACY.map()` |
 | Figma structure | `figma_get_design` (REST) | `figma.js` (also bound variables) |
-| Style probes, span classes against served CSS, render-check, `AEM.compare`, live-snapshot/diff, screenshots | — | **use the browser** |
-| Policy edits | **not available** | `policy.js` with explicit authorization |
+| Rendering and visual comparison | `aem_render`, `aem_inspect_styles`, `aem_compare_visual`, `aem_auto_correct` | render-check, `AEM.compare`, live-snapshot/diff |
+| Policy edits | `aem_get_node`, `aem_edit_node` under `AEM_NODE_ROOTS` | `policy.js` with explicit authorization |
 
 Differences from `aem.js` worth knowing:
 
@@ -43,6 +43,22 @@ Differences from `aem.js` worth knowing:
 - **Receipts** live in `<AEM_TASK_DIR>/<task>/receipts/*.json`. A write is refused before it starts if that folder cannot be written.
 
 There is no transaction across components in an update, and a small window remains between the last re-read and the POST.
+
+## Site profiles and visual checks in 0.3.0
+
+See [the setup and example](../INSTALL.md#site-profiles-and-visual-checks). Run the full browser integration suite with `AEM_CHROME_PATH=/usr/bin/chromium npm test` or set the equivalent path for your platform. Without this variable the browser test skips.
+
+## Working from a reference in 0.2.5
+
+- Use `figma_preview` with a Figma frame URL and `FIGMA_TOKEN` to see the rendered PNG alongside the structure from `figma_get_design`. For large designs, use a section’s `nodeId` or a lower `scale`.
+- Give `aem_get_component` an `exampleRoot` such as `/content/site/en/reference` and `exampleLimit` from 1 to 5. The default returns one example from the supplied page. Without a page or explicit root the search starts at /content. Multiple examples include the original `example` and an `examples` array.
+- Use `aem_rendered_section` with a page path, CSS selector and zero-based index to compare the markup of a working section and your target. It returns server HTML with scripts, styles, templates and input values removed. Use browser tools for computed styles, screenshots and client-side interactions.
+
+## Large responses in 0.2.4
+
+Responses over 90,000 characters return a JSON envelope. Append each `chunk` in order, calling `aem_read_result` with the same `resultId` and the returned `nextOffset` as `offset` until it is null. Parse the combined text once. The server retains the last four large results in memory for the session. If a write result expires, inspect its receipt and the current page before retrying.
+
+Migration maps preserve full text, rich-text flags and responsive settings. Build readback checks the requested placement against all siblings. Check `readback.ok` even when `written` is true.
 
 ## Tools
 
@@ -120,7 +136,7 @@ This folder is the server's source. The plugin runs a single bundled file, built
 
 ```sh
 npm install
-npm test                 # 33 tests
+npm test                 # 52 tests with AEM_CHROME_PATH
 npm run bundle           # writes ../plugins/aem-page-builder/server/aem-server.mjs
 AEM_MCP_SERVER=../plugins/aem-page-builder/server/aem-server.mjs npm test   # same tests against the bundle
 ```
@@ -132,7 +148,7 @@ Commit the bundle and raise `version` in `plugins/aem-page-builder/.claude-plugi
 ```sh
 npm install
 npm run build
-npm test                              # 33 tests: MCP client → server → mock AEM with real dialogs and policies
+npm test                              # 52 tests with AEM_CHROME_PATH: MCP client → server → mock AEM with real dialogs and policies
 node test/probes.mjs dist/index.js    # the 15 review probes against this build
 ```
 
@@ -143,7 +159,8 @@ node test/probes.mjs dist/index.js    # the 15 review probes against this build
 | `AEM_URL` | Author URL, e.g. `http://localhost:4502` |
 | `AEM_USER` / `AEM_PASSWORD` | Basic auth. Use a dedicated author account whose ACLs are limited to the brand content and DAM paths. Never use admin. |
 | `AEM_COOKIE` | Alternative to basic auth: a `login-token=…` cookie from an authenticated session (expires). |
-| `AEM_ALLOWED_ROOTS` | **Required for any write.** Comma-separated, e.g. `/content/travelguard,/content/dam/travelguard`. Enforced inside the HTTP client for every write. |
+| `AEM_NODE_ROOTS` | Direct property edit scopes, disabled by default. See [direct node edits](../INSTALL.md#direct-node-edits). |
+| `AEM_ALLOWED_ROOTS` | **Required for standard authoring tools.** Comma-separated, e.g. `/content/travelguard,/content/dam/travelguard`. Enforced inside the HTTP client for every write. |
 | `AEM_SOURCE_URL`, `AEM_SOURCE_USER`, `AEM_SOURCE_PASSWORD` / `AEM_SOURCE_COOKIE` | Optional older instance to migrate from. The client for it cannot write. |
 | `AEM_ALLOW_UPLOADS` | `true` to enable DAM uploads (default off) |
 | `AEM_ALLOW_PUBLISH` | `true` to enable replication (default off) |
@@ -213,3 +230,23 @@ Found by running 0.2 against real dialogs, templates and pages:
 - Panel items were forced to be Containers even where the panel's policy allows other components.
 - The write guard relied on each tool calling it; it now sits in the HTTP client, and the source-instance client cannot write.
 - Added: unique-id check, optional template check, position check, receipts for created pages, receipt-folder check before any write, `refresh` on `aem_inventory`.
+
+## Compare live authoring runs
+
+Use a staging author with read access and Chrome. Give each agent the same mockup, content, template and time budget. Run one with MCP and one independently on separate copies. Record elapsed seconds and human interventions for each run. Repeat across brands and templates, using matching crops and one 1× Figma frame per viewport. Save a private JSON file like this example with your own paths and measurements.
+
+```json
+[{
+  "siteRoot": "/content/example",
+  "views": [
+    {"width": 1440, "figmaUrl": "https://www.figma.com/design/KEY/Page?node-id=1-2"},
+    {"width": 390, "figmaUrl": "https://www.figma.com/design/KEY/Page?node-id=1-3"}
+  ],
+  "mcp": {"page": "/content/example/a", "selector": "main", "seconds": 360, "interventions": 1},
+  "independent": {"page": "/content/example/b", "selector": "main", "seconds": 390, "interventions": 2}
+}]
+```
+
+Set `AEM_URL`, AEM credentials, `FIGMA_TOKEN` and optionally `AEM_CHROME_PATH` in the environment. From server-src run `npm run test:live -- /path/to/cases.json`. The bundled server starts with write roots empty, uploads and publishing disabled. It checks discovery, inventory, server rendering and screenshots. Captures persist under the task directory.
+
+The report subtracts independent results from MCP results. Negative deltas favor MCP. Check each width separately and review content, accessibility, links and editability manually. Timings and interventions come from your run log. The script scores completed pages and does not launch agents. Fixture scores only validate the calculation.
