@@ -289,3 +289,14 @@ test("the HTTP client itself refuses writes outside the allowed roots and on the
   await assert.rejects(() => source.postForm("/content/wknd/us", { a: "b" }), /read-only/);
   assert.equal(aem.log.slice(mark).filter((l) => l.method !== "GET").length, 0);
 });
+
+test("WKND article patterns stay separate from landing templates under one root", async () => {
+  const scope = { siteRoot: "/content/wknd", page: PAGE };
+  const article = await call("aem_learn_patterns", scope);
+  assert.ok(article.learned > 0, JSON.stringify(article));
+  const mixed = await call("aem_learn_patterns", { ...scope, references: [LANDING] });
+  assert.match(mixed.error, /different templates/);
+  const landing = await call("aem_find_similar", { ...scope, page: LANDING, query: "container" });
+  assert.notEqual(landing.profileId, article.profileId);
+  assert.deepEqual(landing.matches, []);
+});

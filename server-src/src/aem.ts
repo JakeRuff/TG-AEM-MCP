@@ -57,11 +57,27 @@ export class AemClient {
 
   async request(path: string, init: RequestInit = {}, query?: string): Promise<Response> {
     const headers = { "Cache-Control": "no-cache", ...this.authHeaders(), ...(init.headers as Record<string, string> | undefined) };
+    const read = (init.method ?? "GET") === "GET";
     let res: Response;
-    try {
-      res = await fetch(this.url(path, query), { ...init, headers, redirect: "manual" });
-    } catch (e: any) {
-      throw new AemError(`Cannot reach AEM ${this.label} at ${this.cfg.url}: ${connectionError(e)}`);
+    for (let attempt = 0; ; attempt++) {
+      const retry = read && attempt < 2 && !init.signal?.aborted;
+      let delay = 200 * 2 ** attempt;
+      try {
+        res = await fetch(this.url(path, query), { ...init, headers, redirect: "manual", signal: init.signal ?? AbortSignal.timeout(30000) });
+        if (!retry || ![429, 502, 503, 504].includes(res.status)) break;
+        const header = res.headers.get("retry-after");
+        if (header) {
+          const wait = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+          if (!Number.isFinite(wait) || wait > 5000) break;
+          delay = Math.max(delay, wait);
+        }
+        await res.body?.cancel();
+      } catch (e: any) {
+        if (!retry || !["ECONNRESET", "ETIMEDOUT", "EAI_AGAIN", "UND_ERR_SOCKET"].includes(e.cause?.code)) {
+          throw new AemError(`Cannot reach AEM ${this.label} at ${this.cfg.url}: ${connectionError(e)}`);
+        }
+      }
+      await new Promise(resolve => setTimeout(resolve, delay));
     }
     if (res.status >= 300 && res.status < 400 && res.status !== 300) {
       throw new AemError(`AEM ${this.label} redirected ${init.method ?? "GET"} ${path} (HTTP ${res.status}) — usually an expired session.`, res.status);

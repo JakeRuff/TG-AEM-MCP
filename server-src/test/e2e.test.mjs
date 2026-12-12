@@ -20,8 +20,12 @@ async function call(name, args = {}) {
   return JSON.parse(text);
 }
 
+const taskDir = mkdtempSync(join(tmpdir(), "aem-mcp-"));
 before(async () => {
   aem = await startMockAem();
+  await connect();
+});
+async function connect() {
   client = new Client({ name: "test", version: "1" });
   await client.connect(
     new StdioClientTransport({
@@ -39,12 +43,12 @@ before(async () => {
         AEM_ALLOWED_ROOTS: "/content/tg,/content/dam/tg",
         AEM_NODE_ROOTS: "/conf/tg/settings/wcm/policies/tg,/content/dam/tg/hero.jpg/jcr:content/metadata,/content/tg/us/en/sample/jcr:content",
         AEM_ALLOW_UPLOADS: "true",
-        AEM_TASK_DIR: mkdtempSync(join(tmpdir(), "aem-mcp-")),
+        AEM_TASK_DIR: taskDir,
       },
       stderr: "ignore",
     })
   );
-});
+}
 after(async () => {
   await client?.close();
   aem?.close();
@@ -441,10 +445,19 @@ test("profiles isolate roots and invalidate learned matches after policy changes
 test("cloning warns on unsupported layout and refuses stale or repeated writes", async () => {
   const section = "root/container/kicker";
   const source = aem.get(C + "/kicker");
-  source["cq:responsive"] = { mobile: { width: 12 } };
+  source["cq:responsive"] = { mobile: { width: 12, offset: 0, behavior: "none", custom: "omitted" }, default: { width: "6" } };
   const args = { siteRoot: "/content/tg", page: PAGE, reference: PAGE, section, parent: "root/container", task: "clone" };
   const preview = await call("aem_clone_section", args);
-  assert.match(preview.warnings.join(), /cq:responsive/);
+  assert.match(preview.warnings.join(), /cq:responsive\/mobile\/custom/);
+  assert.equal(preview.tree[0].tree["cq:responsive"].mobile.width, 12);
+  const gridWrite = await call("aem_clone_section", { ...args, dryRun: false });
+  assert.equal(gridWrite.readback?.ok, true, JSON.stringify(gridWrite));
+  const grid = aem.get(gridWrite.created[0])["cq:responsive"];
+  assert.equal(grid.mobile.behavior, "none");
+  assert.equal(grid.mobile.offset, 0);
+  assert.equal(grid.default.width, "6");
+  assert.equal(grid.mobile.custom, undefined);
+  await call("aem_clone_section", args);
   delete source["cq:responsive"];
   const write = { ...args, dryRun: false };
   assert.match((await call("aem_clone_section", write)).error, /stale/);
@@ -470,6 +483,51 @@ test("snapshot and rollback check the baseline and skip subsequent edits", async
   assert.equal(aem.get(path)["jcr:title"], "Kicker");
 });
 
+test("batch preflights all pages, resumes after a blocked page and never duplicates writes", async () => {
+  const second = PAGE + "-second";
+  aem.get("/content/tg/us/en")["sample-second"] = structuredClone(aem.get(PAGE));
+  const plans = [PAGE, second].map(page => ({ page, parent: "root/container", components: [{ type: "title", name: "batch", title: "Batch" }] }));
+  const blocked = await call("aem_build_pages", { plans: [plans[0], { ...plans[1], components: [{ type: "tg/components/text", text: "Policy" }] }] });
+  assert.equal(blocked.valid, false);
+  assert.match(blocked.pages[1].warnings.join(), /Shared policy proposal/);
+  assert.equal(aem.get(C + "/batch"), undefined);
+  const preview = await call("aem_build_pages", { plans, task: "resume" });
+  assert.ok(preview.jobId, JSON.stringify(preview));
+  const apply = { jobId: preview.jobId, dryRun: false };
+  const parent = aem.get(second + "/jcr:content/root/container");
+  parent.batch = { "jcr:primaryType": "nt:unstructured" };
+  const partial = await call("aem_build_pages", apply);
+  assert.deepEqual(partial.pages.map(p => p.action), ["written","blocked"]);
+  await client.close();
+  await connect();
+  delete parent.batch;
+  const resumed = await call("aem_build_pages", apply);
+  assert.deepEqual(resumed.pages.map(p => p.action), ["verified","written"]);
+  assert.equal(resumed.complete, true);
+  assert.deepEqual((await call("aem_build_pages", apply)).pages.map(p => p.action), ["verified","verified"]);
+  assert.equal((await call("aem_receipts", { task: "resume" })).length, 2);
+  parent.inserted = { "jcr:primaryType": "nt:unstructured" };
+  assert.match((await call("aem_build_pages", apply)).pages[1].error, /order changed/);
+  delete parent.inserted;
+  parent.batch["jcr:title"] = "Another author";
+  assert.equal((await call("aem_build_pages", apply)).complete, false);
+});
+
+test("transient reads retry once after a 503 and failed writes are not repeated", async () => {
+  aem.faults.unavailable = PAGE + "/jcr:content.infinity.json";
+  const start = aem.log.length;
+  const result = await call("aem_get_page", { path: PAGE });
+  assert.equal(result.path, PAGE);
+  assert.equal(aem.log.slice(start).filter(r => r.path === PAGE + "/jcr:content.infinity.json").length, 2);
+  aem.faults.unavailable = C;
+  const plans = [{ page: PAGE, parent: "root/container", components: [{ type: "title", name: "uncertain", title: "Once" }] }];
+  const preview = await call("aem_build_pages", { plans, task: "uncertain" });
+  const apply = { jobId: preview.jobId, dryRun: false };
+  assert.equal((await call("aem_build_pages", apply)).pages[0].action, "inspect");
+  assert.equal((await call("aem_build_pages", apply)).pages[0].action, "blocked");
+  assert.equal(aem.log.slice(start).filter(r => r.method === "POST" && r.path === C).length, 1);
+});
+
 test("Chromium measures responsive sections and trials policy classes before applying", { skip: !process.env.AEM_CHROME_PATH }, async () => {
   const page = aem.get(PAGE);
   const section = "root/container/kicker";
@@ -477,7 +535,7 @@ test("Chromium measures responsive sections and trials policy classes before app
   Object.defineProperty(page, "testHtml", { configurable: true, get() {
     const active = aem.get(C + "/kicker")["cq:styleIds"]?.includes("1001");
     return `<style>body{margin:0}div{height:60px;background:blue}.cmp-title--display,#reference{background:red}
-      .mobile #reference{background:blue}</style><script>if(innerWidth < 500) document.documentElement.className="mobile"</script><div id="reference"></div><div id="hero" class="${active ? "cmp-title--display" : ""}"></div>`;
+      @media (max-width: 499px){#reference{background:blue}}</style><div id="reference"></div><div id="hero" class="${active ? "cmp-title--display" : ""}"></div>`;
   } });
   try {
     const rendered = await client.callTool({ name: "aem_render", arguments: { page: PAGE, selector: "#reference", widths: [800,390,600] } });
@@ -492,7 +550,14 @@ test("Chromium measures responsive sections and trials policy classes before app
     const visualMatch = await call("aem_find_similar", { ...scope, reference });
     assert.equal(visualMatch.matches[0].section, section);
     assert.ok(visualMatch.matches[0].visualError > 0);
-    const args = { page: PAGE, section, selector, width: 800, reference, candidates: [["Size / Display"]] };
+    const viaFigma = await call("aem_find_similar", { ...scope, figmaUrl: "https://www.figma.com/design/example/Page?node-id=1-2" });
+    assert.ok(viaFigma.reference, JSON.stringify(viaFigma));
+    assert.equal(viaFigma.matches[0].section, section);
+    const site = await call("aem_discover_site", { ...scope, widths: [800,390] });
+    assert.deepEqual(site.conventions.map(c => c.width), [800,390]);
+    assert.match(site.conventions[1].mediaQueries.join(), /499px/);
+    assert.ok(site.conventions[0].surfaces.includes("rgb(255, 0, 0)"));
+    const args = { ...scope, section, selector, width: 800, reference };
     const unreviewed = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: ["1001"] });
     assert.match(unreviewed.error, /preview/);
     const guarded = await call("aem_auto_correct", { ...args, otherViews: [{ width: 390, reference: reports[1].captureId }] });
@@ -505,12 +570,36 @@ test("Chromium measures responsive sections and trials policy classes before app
     assert.equal(aem.get(C + "/kicker")["cq:styleIds"], undefined);
     const applied = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
     assert.equal(applied.improved, true, JSON.stringify(applied));
+    assert.ok(applied.learnedProfile, JSON.stringify(applied));
+    const learnedMatch = await call("aem_find_similar", { ...scope, reference });
+    assert.equal(learnedMatch.matches[0].visualError, 0);
+    assert.ok(learnedMatch.matches[0].verifiedGain > 0);
     assert.deepEqual(applied.actualViews.map(v => v.error), [0, 0]);
     const replay = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
     assert.match(replay.error, /preview/);
     const detail = await call("aem_inspect_styles", { page: PAGE, section, selector, width: 800 });
     assert.equal(detail.metrics[0].background, "rgb(255, 0, 0)");
     assert.equal((await call("aem_compare_visual", { reference, actual: applied.actual.captureId })).error, 0);
+  } finally {
+    delete page.testHtml;
+  }
+});
+
+test("paired benchmark compares two crops to one Figma frame without writes", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const { benchmark } = await import("./live.mjs");
+  const page = aem.get(PAGE);
+  page.testHtml = '<style>div{width:1px;height:1px}#a{background:black}#b{background:white}</style><div id="a"></div><div id="b"></div>';
+  const start = aem.log.length;
+  try {
+    const [result] = await benchmark(client, [{
+      siteRoot: "/content/tg", views: [{ width: 390, figmaUrl: "https://www.figma.com/design/example/Page?node-id=1-2" }],
+      mcp: { page: PAGE, selector: "#a", seconds: 50, interventions: 1 },
+      independent: { page: PAGE, selector: "#b", seconds: 80, interventions: 3 },
+    }]);
+    assert.equal(result.delta.seconds, -30);
+    assert.equal(result.delta.interventions, -2);
+    assert.equal(result.delta.errors[0].error, -1);
+    assert.ok(aem.log.slice(start).every(r => r.method === "GET"));
   } finally {
     delete page.testHtml;
   }

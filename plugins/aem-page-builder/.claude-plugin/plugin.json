@@ -1,7 +1,7 @@
 {
   "name": "aem-page-builder",
   "displayName": "AEM 6.5 Page Builder",
-  "version": "0.3.1",
+  "version": "0.6.0-rc.1",
   "description": "Build AEM 6.5 pages from Figma or migrate old pages as native authored content: discover what a page supports, dry-run a component plan, write it in one request, read back and keep receipts.",
   "author": { "name": "TGAEM team" },
   "keywords": ["aem", "aem-6.5", "figma", "migration", "mcp"],

@@ -1,6 +1,6 @@
 import { renameSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { AemClient, AemError } from "./aem.js";
 import { ComponentRegistry } from "./dialog.js";
 import { PolicyResolver } from "./policy.js";
@@ -15,6 +15,7 @@ export interface Receipt {
   target: string;
   page: string;
   parentPath?: string;
+  verifiedOrder?: string[];
   contentAccepted?: boolean;
   nodes: { path: string; intended: any; snapshot?: any; status: "created" | "missing" | "unknown" }[];
   updates?: { path: string; before: Record<string, unknown>; after: Record<string, unknown>; error?: string }[];
@@ -122,6 +123,8 @@ export function flattenTree(prefix: string, tree: any, out: [string, string][] =
 
 const newId = () => `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomUUID().slice(0, 8)}`;
 
+export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+
 export class Builder {
   private compiler: PlanCompiler;
 
@@ -180,8 +183,11 @@ export class Builder {
     return file;
   }
 
-  async build(plan: BuildPlan, opts: { dryRun: boolean; task: string }) {
+  async build(plan: BuildPlan, opts: { dryRun: boolean; task: string; fingerprint?: string; onPending?: (id: string) => void }) {
     const compiled = await this.compiler.compile(plan);
+    if (opts.fingerprint && opts.fingerprint !== digest([plan, compiled.nodes])) {
+      compiled.errors.push("Compiled output changed since preview. Review a new plan for the remaining pages.");
+    }
     for (const n of compiled.nodes) {
       try {
         this.aem.assertWritable(`${compiled.parentPath}/${n.name}`);
@@ -207,10 +213,10 @@ export class Builder {
     }
     if (!report.valid) throw new AemError(`Plan refused:\n- ${compiled.errors.join("\n- ")}`);
     this.assertCanRecord(opts.task);
-    return this.write(compiled, plan, opts.task);
+    return this.write(compiled, plan, opts.task, opts.onPending);
   }
 
-  private async write(c: Compiled, plan: BuildPlan, task: string) {
+  private async write(c: Compiled, plan: BuildPlan, task: string, onPending?: (id: string) => void) {
     // Last-moment parent comparison: refuse if the container changed since validation.
     const now = await this.aem.getJson(c.parentPath, 1);
     const nowChildren = Object.keys(now).filter((k) => isNode(now[k]));
@@ -224,6 +230,7 @@ export class Builder {
 
     receipt.error = "Build pending or interrupted. Inspect the page before retrying.";
     this.saveReceipt(receipt);
+    onPending?.(receipt.id);
     try {
       // One request for the whole plan: all components are stored, or none.
       const pairs: [string, string][] = [];
@@ -266,7 +273,8 @@ export class Builder {
         if (placement === "before") index = expected.indexOf(anchor);
         if (placement === "after") index = expected.indexOf(anchor) + 1;
         expected.splice(index, 0, ...c.nodes.map((node) => node.name));
-        if (actual.join("|") !== expected.join("|")) {
+        receipt.verifiedOrder = actual;
+        if (JSON.stringify(actual) !== JSON.stringify(expected)) {
           receipt.readback.mismatches.push(`${c.parentPath}: expected order ${expected.join(", ")}, found ${actual.join(", ")}`);
         }
       } catch (e: any) {

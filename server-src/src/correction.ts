@@ -11,7 +11,9 @@ export const correction = z.object({
   page: pagePath, section: relativePath, selector: z.string().min(1),
   ...view.shape,
   otherViews: z.array(view).max(3).default([]).describe("Additional viewport widths and matching reference capture IDs. Every view must be at least as close as before."),
-  candidates: z.array(z.array(z.string())).min(1).max(12),
+  siteRoot: pagePath.optional().describe("Approved site root for reusing verified choices. Defaults to this page only."),
+  compareSelector: z.string().min(1).optional().describe("Stable outer crop for checking offsets, alignment and image placement."),
+  candidates: z.array(z.array(z.string())).min(1).max(12).optional().describe("Omit to try learned and available policy combinations automatically."),
   approvedStyles: z.array(z.string()).optional(),
 });
 type Args = z.infer<typeof correction> & { task: string; dryRun: boolean };
@@ -27,6 +29,9 @@ export class Correction {
     const views = [{ width: args.width, reference: args.reference }, ...args.otherViews];
     if (new Set(views.map(v => v.width)).size !== views.length) throw new Error("Use one reference per width.");
     this.policies.clear();
+    const scope = { page, siteRoot: args.siteRoot ?? page };
+    if (page !== scope.siteRoot && !page.startsWith(scope.siteRoot + "/")) throw new Error("Page outside siteRoot");
+    const crop = args.compareSelector ?? selector;
     const detail = await this.sites.describe(page, section);
     const { groups, ids } = detail;
     const options = groups.flatMap(g => g.styles);
@@ -36,13 +41,46 @@ export class Correction {
       return option.classes.split(/\s+/).filter(Boolean);
     });
     const current = classes(ids);
-    const candidates = args.candidates.map(requested => {
+    const suggest = async () => {
+      const previous = await this.sites.priorStyles(scope, detail.type);
+      const choices = new Map<string, string[]>();
+      const add = (proposal: string[]) => {
+        const resolved = this.policies.resolveStyles(groups, proposal);
+        if (resolved.errors.length || choices.size >= 12) return;
+        const key = [...resolved.ids].sort().join("|");
+        if (key !== [...ids].sort().join("|")) choices.set(key, resolved.ids);
+      };
+      for (const saved of previous) add(saved);
+      const variants = groups.map(group => {
+        const members = new Set(group.styles.map(s => s.id));
+        const rest = ids.filter(id => !members.has(id));
+        const alternatives = group.styles.filter(s => s.classes && !ids.includes(s.id))
+          .map(s => [...(group.multiple ? ids : rest), s.id]);
+        if (rest.length !== ids.length) alternatives.push(rest);
+        return alternatives;
+      });
+      // Include combinations when two independent groups need to change together.
+      const first = variants.flatMap(group => group.length ? [group[0]] : []);
+      for (const proposal of first) add(proposal);
+      for (let i = 0; i < first.length && choices.size < 12; i++) {
+        for (const other of first.slice(i + 1, i + 4)) {
+          const pair = new Set([...first[i], ...other]);
+          add([...pair].filter(id => !ids.includes(id) || (first[i].includes(id) && other.includes(id))));
+        }
+      }
+      for (let i = 1; i < 12 && choices.size < 12; i++) {
+        for (const group of variants) if (group[i]) add(group[i]);
+      }
+      if (!choices.size) throw new Error("No alternative style classes. Review the component style policy " + (detail.policy ?? "mapping") + " before proposing a shared change.");
+      return [...choices.values()];
+    };
+    const candidates = (args.candidates ?? await suggest()).map(requested => {
       const resolved = this.policies.resolveStyles(groups, requested);
       if (resolved.errors.length) throw new Error(resolved.errors.join(", "));
       return { ids: resolved.ids, classes: classes(resolved.ids) };
     });
     // Keep the existing approvedStyles API while binding it to a real preview in this session.
-    const key = createHash("sha256").update(JSON.stringify({ page, section, selector, task, views, detail, candidates })).digest("hex");
+    const key = createHash("sha256").update(JSON.stringify({ scope, section, selector, crop, task, views, detail, candidates })).digest("hex");
     for (const [k, expires] of this.previews) if (expires <= Date.now()) this.previews.delete(k);
     if (!dryRun && !this.previews.delete(key)) throw new Error("Missing, stale or expired correction preview. Dry-run these exact inputs first.");
 
@@ -53,7 +91,7 @@ export class Correction {
         const reference = this.visual.read(view.reference);
         const tab = await open(view.width);
         const capture = async () => {
-          const { data } = await this.visual.capture(tab, selector);
+          const { data } = await this.visual.capture(tab, crop);
           retainedBytes += data.byteLength;
           if (retainedBytes > 96 * 1024 * 1024) throw new Error("Capture budget exceeded. Use smaller sections or fewer candidates.");
           return { data, ...this.visual.difference(reference, PNG.sync.read(Buffer.from(data))) };
@@ -61,6 +99,9 @@ export class Correction {
         const baseline = await capture();
         const attempts = [];
         if (trial) {
+          if ((await tab.$$(selector)).length !== 1) throw new Error("Choose a unique component wrapper.");
+          const inside = await tab.$eval(crop, (el, child) => el.contains(document.querySelector(child)), selector);
+          if (!inside) throw new Error("The comparison crop must include the component.");
           const original = await tab.$eval(selector, el => el.getAttribute("class") ?? "");
           for (const candidate of candidates) {
             await tab.$eval(selector, (el, original, remove, add) => {
@@ -109,7 +150,16 @@ export class Correction {
       const actualViews = (await measure(false)).map(t => ({ width: t.width, ...report(t.baseline) }));
       const gains = actualViews.map((v, i) => comparisons[i].baseline.error - v.error);
       const improved = gains.every(g => g >= 0) && gains.some(g => g > 0);
-      return { ...trial, update, actual: actualViews[0], actualViews, improved,
+      let learnedProfile;
+      let learningError;
+      if (improved) {
+        try {
+          learnedProfile = await this.sites.remember(scope, section, crop, gains, actualViews);
+        } catch (error) {
+          learningError = String(error);
+        }
+      }
+      return { ...trial, update, actual: actualViews[0], actualViews, improved, learnedProfile, learningError,
         next: improved ? undefined : "Preview aem_rollback with the update receipt before continuing." };
     } catch (error) {
       return { ...trial, update, verificationError: String(error) };

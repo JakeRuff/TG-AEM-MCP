@@ -65,6 +65,55 @@ export class Visual {
     }
   }
 
+  async conventions(page: string, widths: number[]) {
+    return this.browser(page, async open => {
+      const profiles = [];
+      for (const width of widths) {
+        const tab = await open(width);
+        const tokens = await tab.evaluate(async () => {
+          await document.fonts.ready;
+          const counts: Record<string, Map<string, number>> = {};
+          for (const node of Array.from(document.querySelectorAll("body, body *")).slice(0, 2000)) {
+            if (!node.getClientRects().length) continue;
+            const css = getComputedStyle(node);
+            if (css.visibility === "hidden") continue;
+            const text = Array.from(node.childNodes).some(n => n.nodeType === 3 && n.textContent?.trim());
+            const values = {
+              typography: text ? [css.fontFamily + " " + css.fontWeight + " " + css.fontSize + "/" + css.lineHeight] : [],
+              colors: text ? [css.color] : [],
+              surfaces: [css.backgroundColor],
+              spacing: [css.paddingTop, css.paddingLeft, css.marginBottom, css.rowGap, css.columnGap],
+              layouts: [css.display === "grid" ? "grid " + css.gridTemplateColumns : css.display === "flex" ? "flex " + css.flexDirection : ""],
+            };
+            for (const [key, list] of Object.entries(values)) {
+              const group = counts[key] ??= new Map();
+              for (const item of list) {
+                if (!item || ["0px", "normal", "rgba(0, 0, 0, 0)"].includes(item)) continue;
+                group.set(item, (group.get(item) ?? 0) + 1);
+              }
+            }
+          }
+          const media = new Set<string>();
+          for (const sheet of Array.from(document.styleSheets)) {
+            try {
+              for (const rule of Array.from(sheet.cssRules)) {
+                if (rule instanceof CSSMediaRule && /width/i.test(rule.conditionText)) media.add(rule.conditionText);
+                if (media.size >= 40) break;
+              }
+            } catch { /* Cross-origin stylesheet rules are inaccessible. */ }
+            if (media.size >= 40) break;
+          }
+          counts.mediaQueries = new Map([...media].map(query => [query, Number(matchMedia(query).matches)]));
+          return Object.fromEntries(Object.entries(counts).map(([key, group]) =>
+            [key, [...group].sort((a,b) => b[1] - a[1]).slice(0, 8).map(([value]) => value)]));
+        });
+        profiles.push({ width, ...tokens });
+        await tab.close();
+      }
+      return profiles;
+    });
+  }
+
   async capture(tab: Page, selector: string) {
     const width = tab.viewport()!.width;
     const el = await tab.waitForSelector(selector, { visible: true, timeout: 5000 });
@@ -93,7 +142,8 @@ export class Visual {
         const style = getComputedStyle(n);
         const { x, y, width, height } = n.getBoundingClientRect();
         return { tag: n.tagName, classes: n.className.toString(), x: x + scrollX, y: y + scrollY, width, height,
-          font: style.font, color: style.color, background: style.backgroundColor, padding: style.padding,
+          textAlign: style.textAlign, alignItems: style.alignItems, justifyContent: style.justifyContent,
+          objectPosition: style.objectPosition, font: style.font, color: style.color, background: style.backgroundColor, padding: style.padding,
           margin: style.margin, gap: style.gap, display: style.display, objectFit: style.objectFit,
           overflow: n.scrollWidth > n.clientWidth && n.clientWidth > 0 };
       });

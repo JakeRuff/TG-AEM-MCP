@@ -208,6 +208,10 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
     const raw = Buffer.concat(chunks);
     log.push({ method: req.method, path, search: url.search, body: req.method === "GET" ? undefined : raw.toString() });
 
+    if (faults.unavailable === path) {
+      delete faults.unavailable;
+      return send(503, "temporarily unavailable", "text/plain");
+    }
     if (req.method === "GET") {
       if (path === "/libs/granite/csrf/token.json") return send(200, { token });
       if (path === "/bin/querybuilder.json") return send(200, query(url.searchParams));

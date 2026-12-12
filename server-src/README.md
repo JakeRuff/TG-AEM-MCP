@@ -136,7 +136,7 @@ This folder is the server's source. The plugin runs a single bundled file, built
 
 ```sh
 npm install
-npm test                 # 48 tests with AEM_CHROME_PATH
+npm test                 # 52 tests with AEM_CHROME_PATH
 npm run bundle           # writes ../plugins/aem-page-builder/server/aem-server.mjs
 AEM_MCP_SERVER=../plugins/aem-page-builder/server/aem-server.mjs npm test   # same tests against the bundle
 ```
@@ -148,7 +148,7 @@ Commit the bundle and raise `version` in `plugins/aem-page-builder/.claude-plugi
 ```sh
 npm install
 npm run build
-npm test                              # 48 tests with AEM_CHROME_PATH: MCP client → server → mock AEM with real dialogs and policies
+npm test                              # 52 tests with AEM_CHROME_PATH: MCP client → server → mock AEM with real dialogs and policies
 node test/probes.mjs dist/index.js    # the 15 review probes against this build
 ```
 
@@ -230,3 +230,23 @@ Found by running 0.2 against real dialogs, templates and pages:
 - Panel items were forced to be Containers even where the panel's policy allows other components.
 - The write guard relied on each tool calling it; it now sits in the HTTP client, and the source-instance client cannot write.
 - Added: unique-id check, optional template check, position check, receipts for created pages, receipt-folder check before any write, `refresh` on `aem_inventory`.
+
+## Compare live authoring runs
+
+Use a staging author with read access and Chrome. Give each agent the same mockup, content, template and time budget. Run one with MCP and one independently on separate copies. Record elapsed seconds and human interventions for each run. Repeat across brands and templates, using matching crops and one 1× Figma frame per viewport. Save a private JSON file like this example with your own paths and measurements.
+
+```json
+[{
+  "siteRoot": "/content/example",
+  "views": [
+    {"width": 1440, "figmaUrl": "https://www.figma.com/design/KEY/Page?node-id=1-2"},
+    {"width": 390, "figmaUrl": "https://www.figma.com/design/KEY/Page?node-id=1-3"}
+  ],
+  "mcp": {"page": "/content/example/a", "selector": "main", "seconds": 360, "interventions": 1},
+  "independent": {"page": "/content/example/b", "selector": "main", "seconds": 390, "interventions": 2}
+}]
+```
+
+Set `AEM_URL`, AEM credentials, `FIGMA_TOKEN` and optionally `AEM_CHROME_PATH` in the environment. From server-src run `npm run test:live -- /path/to/cases.json`. The bundled server starts with write roots empty, uploads and publishing disabled. It checks discovery, inventory, server rendering and screenshots. Captures persist under the task directory.
+
+The report subtracts independent results from MCP results. Negative deltas favor MCP. Check each width separately and review content, accessibility, links and editability manually. Timings and interventions come from your run log. The script scores completed pages and does not launch agents. Fixture scores only validate the calculation.

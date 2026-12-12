@@ -1,3 +1,4 @@
+import { Batch } from "./batch.js";
 import { Correction, correction } from "./correction.js";
 import { load } from "cheerio";
 import { randomUUID } from "node:crypto";
@@ -144,7 +145,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
 
   server.registerTool("aem_discover_site", {
     description: "Inspect an approved siteRoot and representative page. Get same-site page candidates, template, policies, authored patterns and DAM folders.",
-    inputSchema: { ...scope, limit: z.number().int().min(1).max(100).default(20) },
+    inputSchema: { ...scope, widths: z.array(shot.width).max(4).default([1440, 390]).describe("Discover computed brand conventions. Use [] for repository only."), limit: z.number().int().min(1).max(100).default(20) },
   }, wrap((args: Parameters<Sites["discover"]>[0]) => sites.discover(args)));
 
   server.registerTool("aem_learn_patterns", {
@@ -153,21 +154,37 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       samples: z.array(z.object({ ...section, selector: z.string().min(1), width: shot.width })).max(10).default([]) },
   }, wrap((args: Parameters<Sites["learn"]>[0]) => sites.learn(args)));
 
+  const previewFrame = async (url: string, nodeId?: string, scale = 1) => {
+    const parsed = parseFigmaUrl(url);
+    const id = nodeId ?? parsed.nodeId;
+    if (!id) throw new Error("Choose a frame or section with nodeId or a node-id URL.");
+    const images = await figma.imageUrls(parsed.fileKey, [id], "png", scale);
+    if (!images[id]) throw new Error(`Figma could not render ${id}. Choose a visible section.`);
+    const { data } = await figma.download(images[id]);
+    if (data.length > 4_000_000) throw new Error("Preview exceeds 4 MB. Choose a smaller section or lower scale.");
+    if (!Buffer.from(data.subarray(0, 8)).equals(Buffer.from("89504e470d0a1a0a", "hex"))) throw new Error("Figma returned an invalid PNG.");
+    return { data, captureId: visual.save(data) };
+  };
+
   server.registerTool("aem_find_similar", {
-    description: "Find learned sections by keywords from a mockup, component names, child types, headings and styles within this site's template and policy profile. Supply reference capture ID to rank visual samples by pixel difference.",
-    inputSchema: { ...scope, query: z.string().default(""), reference: captureId.optional(), limit: z.number().int().min(1).max(20).default(5) },
-  }, wrap((args: Parameters<Sites["find"]>[0]) => sites.find(args)));
+    description: "Find learned sections by keywords from a mockup, component names, child types, headings and styles within this site's template and policy profile. Supply figmaUrl or reference capture ID to rank visual samples by pixel difference.",
+    inputSchema: { ...scope, query: z.string().default(""), figmaUrl: z.string().optional(), reference: captureId.optional(), limit: z.number().int().min(1).max(20).default(5) },
+  }, wrap(async (args: Parameters<Sites["find"]>[0] & { figmaUrl?: string }) => {
+    if (args.figmaUrl && args.reference) throw new Error("Choose figmaUrl or reference.");
+    const reference = args.figmaUrl ? (await previewFrame(args.figmaUrl)).captureId : args.reference;
+    return { ...await sites.find({ ...args, reference }), reference };
+  }));
 
   server.registerTool("aem_clone_section", {
-    description: "Rebuild a same-site reference section (relative to jcr:content) under target page/parent. Overrides apply to root dialog fields. Review the dry-run tree, omissions, links and assets. Apply the same request within ten minutes. Copies dialog fields and component children only.",
+    description: "Rebuild a same-site reference section (relative to jcr:content) under target page/parent. Overrides apply to root dialog fields. Review the dry-run tree, omissions, links and assets. Apply the same request within ten minutes. Copies dialog fields, component children and standard responsive grid settings.",
     inputSchema: { ...scope, ...writeOptions, reference: pagePath, section: relativePath, parent: relativePath,
       fields: z.record(z.string(), z.unknown()).default({}) },
   }, wrap((args: Parameters<Sites["clone"]>[0]) => sites.clone(args)));
 
   server.registerTool("aem_render", {
     description: "Capture a page or CSS section at viewport widths in Chrome. Returns PNGs, capture IDs and computed layout metrics. Choose a unique selector.",
-    inputSchema: { page: pagePath, selector: shot.selector, widths },
-  }, async ({ page, selector, widths }) => {
+    inputSchema: { page: pagePath, selector: shot.selector, widths, summaryOnly: z.boolean().default(false).describe("Return only capture IDs and wrapper metrics without PNG payloads.") },
+  }, async ({ page, selector, widths, summaryOnly }) => {
     try {
       return await visual.browser(page, async open => {
         const images = [];
@@ -176,7 +193,8 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
           const tab = await open(width);
           const { data, ...report } = await visual.capture(tab, selector);
           await tab.close();
-          reports.push({ ...report, captureId: visual.save(data) });
+          reports.push({ ...report, metrics: summaryOnly ? report.metrics.slice(0, 1) : report.metrics, captureId: visual.save(data) });
+          if (summaryOnly) continue;
           images.push({ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") });
         }
         return { content: [{ type: "text" as const, text: JSON.stringify(reports) }, ...images] };
@@ -616,6 +634,20 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       .passthrough()
   );
 
+  const batch = new Batch(target, builder, policies, join(cfg.taskDir, "jobs"));
+  server.registerTool("aem_build_pages", {
+    description: "Preview up to 20 existing pages together. Use the returned jobId alone to inspect or resume, with dryRun:false to apply. Stops on errors. Completed pages are verified and skipped.",
+    inputSchema: {
+      plans: z.array(z.object({ page: pagePath, parent: relativePath, template: z.string().optional(),
+        position: z.string().optional(), components: z.array(planComponent).min(1) })).min(1).max(20).optional(),
+      jobId: z.string().uuid().optional(), ...writeOptions,
+    },
+  }, wrap(async (args: { plans?: import("./plan.js").BuildPlan[]; task: string; jobId?: string; dryRun: boolean }) => {
+    if (args.jobId && !args.plans) return batch.resume(args.jobId, args.dryRun);
+    if (!args.jobId && args.plans && args.dryRun) return batch.preview(args.task, args.plans);
+    throw new Error("Preview with plans first. Supply only jobId to resume.");
+  }));
+
   server.registerTool(
     "aem_build",
     {
@@ -782,15 +814,8 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     },
     async ({ url, nodeId, scale }) => {
       try {
-        const parsed = parseFigmaUrl(url);
-        const id = nodeId ?? parsed.nodeId;
-        if (!id) throw new Error("Choose a frame or section with nodeId or a node-id URL.");
-        const images = await figma.imageUrls(parsed.fileKey, [id], "png", scale);
-        if (!images[id]) throw new Error(`Figma could not render ${id}. Choose a visible section.`);
-        const { data } = await figma.download(images[id]);
-        if (data.length > 4_000_000) throw new Error("Preview exceeds 4 MB. Choose a smaller section or lower scale.");
-        if (!Buffer.from(data.subarray(0, 8)).equals(Buffer.from("89504e470d0a1a0a", "hex"))) throw new Error("Figma returned an invalid PNG.");
-        return { content: [{ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") }, { type: "text" as const, text: JSON.stringify({ captureId: visual.save(data), scale }) }] };
+        const { data, captureId } = await previewFrame(url, nodeId, scale);
+        return { content: [{ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") }, { type: "text" as const, text: JSON.stringify({ captureId, scale }) }] };
       } catch (error) {
         return fail(error);
       }

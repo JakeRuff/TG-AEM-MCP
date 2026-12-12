@@ -6,7 +6,7 @@ import { AemClient } from "./aem.js";
 import { Builder, rows } from "./build.js";
 import { ComponentRegistry } from "./dialog.js";
 import { Visual } from "./visual.js";
-import { getDeep, PlanComponent } from "./plan.js";
+import { getDeep, PlanComponent, responsiveGrid } from "./plan.js";
 import { PageContext, PolicyResolver } from "./policy.js";
 
 export const pagePath = z.string().regex(/^\/content\/[^?#%\\]+$/).refine(path =>
@@ -16,8 +16,30 @@ export const relativePath = z.string().min(1).refine(path => path.split("/").eve
 export const scope = { siteRoot: pagePath, page: pagePath };
 type Scope = { siteRoot: string; page: string };
 type Sample = { page: string; section: string; selector: string; width: number };
-type Pattern = { samples?: { width: number; captureId: string; selector: string; metrics: unknown }[]; page: string; section: string; type: string; styles: string[]; terms: string; previewUrl: string };
+type Pattern = { verifiedGain?: number; samples?: { width: number; captureId: string; selector: string; metrics?: unknown }[]; page: string; section: string; type: string; styles: string[]; terms: string; previewUrl: string };
 const hash = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+
+function copyGrid(grid: any, rel: string, omissions: string[]) {
+  if (!grid || typeof grid !== "object" || Array.isArray(grid)) return;
+  const result: Record<string, unknown> = {};
+  for (const [name, layout] of Object.entries<any>(grid)) {
+    if (name === "jcr:primaryType") continue;
+    const path = rel + "/cq:responsive/" + name;
+    if (!/^[a-zA-Z0-9_-]+$/.test(name) || !layout || typeof layout !== "object" || Array.isArray(layout)) {
+      omissions.push(path);
+      continue;
+    }
+    const copy: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(layout)) {
+      if (key === "jcr:primaryType") continue;
+      if (["width", "offset"].includes(key) && ["string", "number"].includes(typeof value) && /^\d+$/.test(String(value))) copy[key] = value;
+      else if (key === "behavior" && typeof value === "string") copy[key] = value;
+      else omissions.push(path + "/" + key);
+    }
+    if (Object.keys(copy).length) result[name] = copy;
+  }
+  if (Object.keys(result).length) return result;
+}
 
 export class Sites {
   private clonePreviews = new Map<string, number>();
@@ -53,11 +75,13 @@ export class Sites {
       if (template.policies) await collect(template.policies);
       mappings.template = template;
     }
-    const profileId = hash([this.client.cfg.url, this.client.cfg.user, siteRoot, ctx.template, mappings]);
+    const { url, user, cookie, token } = this.client.cfg;
+    const author = cookie || token ? hash([cookie, token]) : user;
+    const profileId = hash([url, author, siteRoot, ctx.template, mappings]);
     return { ctx, profileId, policies: Object.keys(mappings).filter(k => k !== "template") };
   }
 
-  async discover(args: Scope & { limit: number }) {
+  async discover(args: Scope & { limit: number; widths: number[] }) {
     const { ctx, profileId, policies } = await this.profile(args);
     const q = await this.client.queryBuilder({ path: args.siteRoot, type: "cq:Page", "p.limit": String(args.limit) });
     const pages = (q.hits ?? []).map((h: any) => h.path ?? h["jcr:path"]);
@@ -67,7 +91,15 @@ export class Sites {
       if (typeof v === "string" && v.startsWith("/content/dam/")) folders.add(v.slice(0, v.lastIndexOf("/")));
       return v;
     });
-    return { profileId, siteRoot: args.siteRoot, template: ctx.template, policies, pages,
+    let conventions;
+    if (args.widths.length) {
+      try {
+        conventions = await this.visual.conventions(ctx.page, args.widths);
+      } catch (error) {
+        conventions = { unavailable: String(error) };
+      }
+    }
+    return { conventions, profileId, siteRoot: args.siteRoot, template: ctx.template, policies, pages,
       damFolders: [...folders], components: map, next: "Use aem_inventory for allowed components and dialogs. Learn approved reference pages with aem_learn_patterns." };
   }
 
@@ -116,24 +148,63 @@ export class Sites {
       pattern.samples.push({ width: sample.width, selector: sample.selector, captureId, metrics: metrics.slice(0, 5) });
     }
     const replaced = new Set(args.references.length ? args.references : [args.page]);
-    const patterns = [...this.read(profileId).filter(p => !replaced.has(p.page)), ...learned];
+    const previous = this.read(profileId);
+    for (const item of learned) {
+      const prior = previous.find(p => p.page === item.page && p.section === item.section && p.type === item.type && p.styles.join() === item.styles.join());
+      if (prior?.verifiedGain) {
+        item.verifiedGain = prior.verifiedGain;
+        item.samples ??= prior.samples;
+      }
+    }
+    const patterns = [...previous.filter(p => !replaced.has(p.page)), ...learned];
+    this.save(profileId, patterns);
+    return { profileId, learned: learned.length, total: patterns.length };
+  }
+
+  private save(profileId: string, patterns: Pattern[]) {
     const dir = join(this.directory, "profiles");
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmp = join(dir, randomUUID());
     writeFileSync(tmp, JSON.stringify(patterns), { mode: 0o600 });
     renameSync(tmp, join(dir, profileId + ".json"));
-    return { profileId, learned: learned.length, total: patterns.length };
+  }
+
+  async priorStyles(scope: Scope, type: string) {
+    const { profileId } = await this.profile(scope);
+    return this.read(profileId).filter(p => p.type === type && p.verifiedGain)
+      .sort((a,b) => b.verifiedGain! - a.verifiedGain!).slice(0, 4).map(p => p.styles);
+  }
+
+  async remember(scope: Scope, section: string, selector: string, gains: number[],
+    views: { width: number; captureId: string }[]) {
+    const { profileId, ctx } = await this.profile(scope);
+    const current = (await this.patterns(ctx)).find(p => p.section === section);
+    if (!current) throw new Error("Section missing after verification.");
+    current.verifiedGain = gains.reduce((sum, n) => sum + n, 0) / gains.length;
+    current.samples = views.map(({ captureId, width }) => ({ captureId, width, selector }));
+    const others = this.read(profileId).filter(p => p.page !== ctx.page || p.section !== section);
+    this.save(profileId, [...others, current]);
+    return profileId;
   }
 
   async find(args: Scope & { query: string; limit: number; reference?: string }) {
     const { profileId } = await this.profile(args);
     const tokens = new Set(args.query.toLowerCase().match(/[\p{L}\p{N}]+/gu));
     if (!tokens.size && !args.reference) throw new Error("Supply search keywords or a reference capture ID.");
+    const reference = args.reference ? this.visual.read(args.reference) : undefined;
     const matches = this.read(profileId).map(pattern => {
       const words = new Set(pattern.terms.toLowerCase().match(/[\p{L}\p{N}]+/gu));
       const score = [...tokens].filter(t => words.has(t)).length;
-      if (args.reference && pattern.samples?.length) {
-        const errors = pattern.samples.map(s => this.visual.compare(args.reference!, s.captureId).error);
+      if (reference && pattern.samples?.length) {
+        const errors = pattern.samples.flatMap(sample => {
+          try {
+            return [this.visual.difference(reference, this.visual.read(sample.captureId)).error];
+          } catch (error: any) {
+            if (error.code === "ENOENT") return [];
+            throw error;
+          }
+        });
+        if (!errors.length) return { ...pattern, score };
         const visualError = Math.min(...errors);
         return { ...pattern, visualError, score: 1 + tokens.size + (1 - visualError) + 0.1 * score / Math.max(1, tokens.size) };
       }
@@ -162,15 +233,15 @@ export class Sites {
       const styles = this.policies.labelsFor(this.policies.styleGroups(pol?.node), [node["cq:styleIds"] ?? []].flat());
       const children: PlanComponent[] = [];
       for (const [k, v] of Object.entries<any>(node)) {
-        if (["jcr:primaryType", "sling:resourceType", "cq:styleIds", "textIsRich"].includes(k)) continue;
+        if (["jcr:primaryType", "sling:resourceType", "cq:styleIds", "textIsRich", "cq:responsive"].includes(k)) continue;
         if (Object.keys(fields).some(prop => prop === k || prop.startsWith(k + "/"))) continue;
-        if (v?.["sling:resourceType"] && k !== "cq:responsive") {
+        if (v?.["sling:resourceType"]) {
           children.push(await convert(v, rel + "/" + k));
         } else {
           omissions.push(rel + "/" + k);
         }
       }
-      return { type, fields, styles, children };
+      return { type, fields, styles, children, [responsiveGrid]: copyGrid(node["cq:responsive"], rel, omissions) };
     };
     const source = getDeep(ref.content, args.section);
     const component = await convert(source, args.section);
