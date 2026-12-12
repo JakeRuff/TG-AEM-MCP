@@ -40,17 +40,20 @@ export class PolicyResolver {
 
   constructor(private aem: AemClient) {}
 
+  generation = 0;
+
   clear() {
+    this.generation++;
     this.templates.clear();
     this.policyNodes.clear();
     this.groups.clear();
   }
 
-  async pageContext(page: string): Promise<PageContext> {
+  async pageContext(page: string, depth: number | "infinity" = "infinity"): Promise<PageContext> {
     const p = page.replace(/\.html$/, "").replace(/\/jcr:content.*$/, "");
     let jc: any;
     try {
-      jc = await this.aem.getJson(`${p}/jcr:content`, "infinity");
+      jc = await this.aem.getJson(`${p}/jcr:content`, depth);
     } catch (e: any) {
       if (e.status === 404) throw new AemError(`Page not found: ${p}`, 404);
       throw e;

@@ -1,4 +1,6 @@
-import { markupChecks, verifyMarkup } from "./markup.js";
+import { AuthorSession, checkHtml, type Checks } from "./session.js";
+import { pageRead, readPage } from "./read-page.js";
+import { markupChecks } from "./markup.js";
 import { Batch } from "./batch.js";
 import { Correction, correction } from "./correction.js";
 import { load } from "cheerio";
@@ -15,7 +17,7 @@ import { NodeEditor, nodeChanges } from "./node-edit.js";
 import { Sites, scope, pagePath, relativePath } from "./sites.js";
 import { applyPreview, previewChanges, Visual, shot, widths, captureId } from "./visual.js";
 import { getDeep } from "./plan.js";
-import { Builder, rows } from "./build.js";
+import { Builder, digest, rows } from "./build.js";
 import { FigmaClient, parseFigmaUrl, simplify } from "./figma.js";
 import { extractLegacyPage } from "./legacy.js";
 import { mapPage } from "./migrate.js";
@@ -65,10 +67,16 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   const policies = new PolicyResolver(target);
   const isPanel = (chain: string[]) => chain.some(rt => /^core\/wcm\/components\/(accordion|tabs|carousel)\//.test(rt));
   const builder = new Builder(target, registry, policies, cfg.taskDir, cfg.limits);
-  const editor = new NodeEditor(new AemClient(cfg.target, { allowedRoots: cfg.nodeRoots }), builder, () => {
+  const inventories = new Map<string, object>();
+  let expires = Date.now() + 120000;
+  function refresh() {
+    inventories.clear();
     registry.clear();
     policies.clear();
-  });
+    expires = Date.now() + 120000;
+  }
+  const session = new AuthorSession(builder, target, refresh);
+  const editor = new NodeEditor(new AemClient(cfg.target, { allowedRoots: cfg.nodeRoots }), builder, refresh);
   const figma = new FigmaClient(cfg.figmaToken);
   const pick = (i: "target" | "source") => {
     if (i === "source") {
@@ -96,8 +104,9 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   function wrap<A>(fn: (args: A) => Promise<unknown>, allowChunking = true) {
     return async (args: A) => {
       try {
+        if (Date.now() >= expires) refresh();
         const data = await fn(args);
-        let text = typeof data === "string" ? data : JSON.stringify(data, null, 1);
+        let text = typeof data === "string" ? data : JSON.stringify(data);
         if (allowChunking && text.length > MAX_CHARS) {
           const resultId = randomUUID();
           if (results.size >= 4) results.delete(results.keys().next().value!);
@@ -336,21 +345,24 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     "aem_inventory",
     {
       title: "What this page supports",
-      description:
-        "Discover a page's capabilities before planning: its template, every layout container with the components its policy allows, each component's deployed dialog fields, and the style options that apply in each container (the same component can have different styles in different containers). Lists are shared by reference: a container names an allowedSet and, per component, a stylePolicy. Field notation: name:widget, '!' required, '!?' required only in some dialog states, [options], '~' options may be narrowed by the policy, {multifield subfields}.",
+      description: "List container paths and deduplicated allowed types. Scope to container or types for fields and styles. Pass knownId to skip unchanged results, refresh after external changes.",
       inputSchema: {
-        page: z.string().describe("e.g. /content/example/us/en/sample"),
-        includeFields: z.boolean().default(true),
-        includeStyles: z.boolean().default(true),
-        refresh: z.boolean().default(false).describe("Forget cached dialogs, components and policies first (after a deployment)"),
+        page: z.string(), container: relativePath.optional(), types: z.array(z.string().min(1)).min(1).max(100).optional(),
+        includeFields: z.boolean().optional(), includeStyles: z.boolean().optional(),
+        knownId: z.string().optional(), refresh: z.boolean().default(false),
       },
     },
-    wrap(async ({ page, includeFields, includeStyles, refresh }: { page: string; includeFields: boolean; includeStyles: boolean; refresh: boolean }) => {
-      if (refresh) {
-        registry.clear();
-        policies.clear();
-      }
-      const ctx = await policies.pageContext(page);
+    wrap(async (args: { page: string; container?: string; types?: string[]; includeFields?: boolean; includeStyles?: boolean; knownId?: string; refresh: boolean }) => {
+      const { page, container, types, includeFields = !!types, includeStyles = !!types } = args;
+      if (args.refresh) refresh();
+      const ctx = await policies.pageContext(page, container ? container.split("/").length + 1 : "infinity");
+      const key = digest([policies.generation, ctx, container, types, includeFields, includeStyles]);
+      const cached = inventories.get(key);
+      const respond = (data: object) => {
+        const inventoryId = digest(data);
+        return args.knownId === inventoryId ? { page, inventoryId, unchanged: true } : { inventoryId, ...data };
+      };
+      if (cached) return respond(cached);
       const containers: any[] = [];
       const allowedSets: Record<string, string[]> = {};
       const setKeys = new Map<string, string>();
@@ -362,9 +374,10 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         for (const [k, v] of Object.entries<any>(node)) {
           if (!v || typeof v !== "object" || Array.isArray(v)) continue;
           const r = rel ? `${rel}/${k}` : k;
+          if (container && r !== container && !container.startsWith(r + "/")) continue;
           const rt = v["sling:resourceType"];
           const c = typeof rt === "string" ? await registry.component(rt) : null;
-          if (c?.isContainer) {
+          if (c?.isContainer && (!container || r === container)) {
             const pol = await policies.policyFor(ctx, r, rt);
             const childPolicy = await policies.childPolicy(ctx, r, pol, isPanel(c.chain));
             const allowed = childPolicy ? await policies.allowedComponents(childPolicy.node) : null;
@@ -372,15 +385,16 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
             if (childPolicy && childPolicy !== pol) entry.allowedChildrenPolicy = childPolicy.path;
             if (!allowed) entry.allowed = ctx.editable ? "unknown (no policy mapping found here: none exists, or the AEM account cannot read the template's policies)" : "unknown (static template)";
             else {
-              const sigKey = allowed.resourceTypes.join("|");
+              const selected = types ? allowed.resourceTypes.filter(t => types.includes(t)) : allowed.resourceTypes;
+              const sigKey = selected.join("|");
               if (!setKeys.has(sigKey)) {
                 setKeys.set(sigKey, `set${setKeys.size + 1}`);
-                allowedSets[setKeys.get(sigKey)!] = allowed.resourceTypes;
+                allowedSets[setKeys.get(sigKey)!] = selected;
               }
               entry.allowedSet = setKeys.get(sigKey);
               if (allowed.groups.length) entry.allowedGroups = allowed.groups;
               const styles: Record<string, string> = {};
-              for (const art of allowed.resourceTypes) {
+              if (includeFields || includeStyles) for (const art of selected) {
                 const info = await registry.component(art);
                 if (!info) {
                   components[art] ??= { error: "listed in the policy but not deployed" };
@@ -417,7 +431,12 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         }
       };
       await walk(ctx.content, "");
-      return { page: ctx.page, template: ctx.template, editableTemplate: ctx.editable, containers, allowedSets, components, stylePolicies: includeStyles ? stylePolicies : undefined };
+      if (container && !containers.length) throw Error("Container not found: " + container);
+      const data = { page: ctx.page, template: ctx.template, editableTemplate: ctx.editable, containers, allowedSets,
+        selectedTypes: types, components, stylePolicies: includeStyles ? stylePolicies : undefined };
+      if (inventories.size >= 8) inventories.delete(inventories.keys().next().value!);
+      inventories.set(key, data);
+      return respond(data);
     })
   );
 
@@ -426,20 +445,24 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "Component details",
       description:
-        "Full dialog schema for one component (labels, options, multifield subfields, tabs, conditional and policy-driven fields), its super-type chain, and real usages. Set exampleRoot to the relevant brand or reference page and exampleLimit for several variants. With a page: the policy, styles and settings that apply in the given container, plus every other container where the template maps a different policy for it.",
+        "Dialog schema for one component (use fields to select names, includeExample:true to load example content) (labels, options, multifield subfields, tabs, conditional and policy-driven fields), its super-type chain, and real usages. Set exampleRoot to the relevant brand or reference page and exampleLimit for several variants. With a page: the policy, styles and settings that apply in the given container, plus every other container where the template maps a different policy for it.",
       inputSchema: {
         resourceType: z.string(),
         page: z.string().optional().describe("Page whose template policies to read"),
         container: z.string().optional().describe("Container relative to jcr:content, e.g. 'root/container'. Without it, every mapping in the template is listed."),
-        includeExample: z.boolean().default(true),
+        fields: z.array(relativePath).min(1).max(100).optional(),
+        includeExample: z.boolean().optional(),
         exampleRoot: z.string().regex(/^\/content(?:\/[^/]+)*$/).optional().describe("Defaults to the supplied page, or /content without a page."),
         exampleLimit: z.number().int().min(1).max(5).default(1),
       },
     },
-    wrap(async ({ resourceType, page, container, includeExample, exampleRoot, exampleLimit }: { resourceType: string; page?: string; container?: string; includeExample: boolean; exampleRoot?: string; exampleLimit: number }) => {
+    wrap(async ({ resourceType, page, container, fields, includeExample, exampleRoot, exampleLimit }: { fields?: string[]; resourceType: string; page?: string; container?: string; includeExample?: boolean; exampleRoot?: string; exampleLimit: number }) => {
       const info = await registry.component(resourceType);
       if (!info) throw new AemError(`Component not deployed: ${resourceType}`);
-      const out: any = { ...info, fields: await registry.fields(resourceType) };
+      const argsExampleRoot = exampleRoot;
+      const allFields = await registry.fields(resourceType);
+      const out: any = { ...info, fields: fields ? allFields.filter(f => fields.includes(f.property)) : allFields };
+      if (fields) out.missingFields = fields.filter(name => !allFields.some(f => f.property === name));
       if (page) {
         const ctx = await policies.pageContext(page);
         exampleRoot ??= ctx.page;
@@ -459,7 +482,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         if (container) out.policy = await describe(container.replace(/^jcr:content\/?/, "").replace(/\/$/, ""));
         else out.policies = await Promise.all((await policies.mappingsFor(ctx, info.resourceType)).map((m) => describe(m.container)));
       }
-      if (includeExample) {
+      if (includeExample ?? (exampleLimit > 1 || !!argsExampleRoot)) {
         exampleRoot ??= "/content";
         try {
           const q = await target.queryBuilder({
@@ -520,14 +543,10 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     "aem_get_page",
     {
       title: "Read a page's content tree",
-      description: "Read a page's jcr:content tree (authoring metadata removed unless raw). Use 'source' for an old instance.",
-      inputSchema: { path: z.string(), instance: instanceArg, raw: z.boolean().default(false) },
+      description: "Read a page or subtree. Large trees return an outline unless full:true. Select fields for exact values.",
+      inputSchema: { ...pageRead.shape, instance: instanceArg },
     },
-    wrap(async ({ path, instance, raw }: { path: string; instance: "target" | "source"; raw: boolean }) => {
-      const p = path.replace(/\.html$/, "").replace(/\/jcr:content.*$/, "");
-      const jc = await pick(instance).getJson(`${p}/jcr:content`, "infinity");
-      return { path: p, resourceTypes: [...resourceTypes(jc)], content: raw ? jc : trimJcr(jc) };
-    })
+    wrap(async (args: z.infer<typeof pageRead> & { instance: "target" | "source" }) => readPage(pick(args.instance), args))
   );
 
   server.registerTool(
@@ -685,6 +704,15 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     throw new Error("Preview with plans first. Supply only jobId to resume.");
   }));
 
+  const review = {
+    ...writeOptions, full: z.boolean().default(false).describe("Include compiled tree or full per-change details"),
+    expect: markupChecks.optional().describe("Also check these server-rendered selectors after successful readback"),
+  };
+  server.registerTool("aem_apply_plan", {
+    description: "Apply a reviewed build or update once, using the same task and previewId. Revalidates before writing. Never retry an uncertain result.",
+    inputSchema: { previewId: z.string().uuid(), task: taskArg, dryRun: z.literal(false), full: z.boolean().default(false) },
+  }, wrap(async ({ previewId, task, full }: { previewId: string; task: string; full: boolean }) => session.apply(previewId, task, full)));
+
   server.registerTool(
     "aem_build",
     {
@@ -697,11 +725,10 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         position: z.string().optional().describe("'last' (default), 'first', 'before <name>', 'after <name>'"),
         template: z.string().optional().describe("Template the plan was written for; refused if the page uses another"),
         components: z.array(planComponent).min(1),
-        dryRun: dryRunArg,
-        task: taskArg,
+        ...review,
       },
     },
-    wrap(async (a: any) => builder.build({ page: a.page, parent: a.parent, position: a.position, template: a.template, components: a.components }, { dryRun: a.dryRun, task: a.task }))
+    wrap(async (a: any) => session.run({ kind: "build", plan: { page: a.page, parent: a.parent, position: a.position, template: a.template, components: a.components } }, a))
   );
 
   server.registerTool(
@@ -721,11 +748,10 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
             })
           )
           .min(1),
-        dryRun: dryRunArg,
-        task: taskArg,
+        ...review,
       },
     },
-    wrap(async (a: any) => builder.update(a.page, a.changes, { dryRun: a.dryRun, task: a.task }))
+    wrap(async (a: any) => session.run({ kind: "update", page: a.page, changes: a.changes }, a))
   );
 
   server.registerTool(
@@ -789,14 +815,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       description: "Check server HTML for include errors and optional expected CSS selector counts, wrapper classes and data-show-hide-condition tuples. Select the wrapper carrying the attribute. Does not execute client JS.",
       inputSchema: { path: z.string(), instance: instanceArg, expect: markupChecks.optional() },
     },
-    wrap(async ({ path, instance, expect }: { path: string; instance: "target" | "source"; expect?: z.infer<typeof markupChecks> }) => {
-      const c = pick(instance);
-      const p = path.replace(/\.html$/, "");
-      const { status, text } = await c.getText(`${p}.html`, "wcmmode=disabled");
-      const errors = [...text.matchAll(/(Error (?:during include|while processing)[^<]{0,200}|[a-zA-Z.]+(?:Exception|Error):[^<]{0,200})/g)].map((m) => m[1].trim());
-      if (expect) errors.push(...verifyMarkup(text, expect));
-      return { status, assertions: expect?.length ?? 0, ok: status >= 200 && status < 300 && !errors.length, title: text.match(/<title>([\s\S]*?)<\/title>/i)?.[1]?.trim(), bytes: Buffer.byteLength(text), errors: [...new Set(errors)].slice(0, 20), previewUrl: `${c.cfg.url}${p}.html?wcmmode=disabled` };
-    })
+    wrap(async ({ path, instance, expect }: { path: string; instance: "target" | "source"; expect?: Checks }) => checkHtml(pick(instance), path, expect))
   );
 
   server.registerTool(

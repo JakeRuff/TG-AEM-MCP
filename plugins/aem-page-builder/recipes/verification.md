@@ -2,6 +2,8 @@
 
 Choose checks proportional to the change. For metadata, reread the exact property and type. For visual changes compare the saved component values, aem_check_page and a fresh aem_render without preview at the requested widths. Inspect both the affected section and nearby layout.
 
+When a write already returned successful readback and verification for your expect checks, reuse those results. Repeat aem_check_page only for new assertions or changed content. A failed verification can follow a successful save. Inspect the receipt before retrying. Check interactive behavior separately.
+
 Use aem_compare_visual for like-sized crops at equal widths. Inspect the actual PNGs. A lower pixel error can coexist with missing content. Check wrapping, cropping, horizontal overflow, empty and repeated states, and differences around the affected breakpoint. Record which widths have a reference.
 
 A successful receipt confirms the requested properties were stored. Derive expected markup from the original requirements and reference independently of the compiled tree. Pass an expect array to aem_check_page. Each selector defaults to one match. Use count 0 for a removed wrapper. Check classes on the actual styled wrapper and select the element carrying data-show-hide-condition for each rule.

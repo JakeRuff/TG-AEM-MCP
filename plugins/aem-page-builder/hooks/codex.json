@@ -2,7 +2,7 @@
   "hooks": {
     "PostToolUse": [
       {
-        "matcher": "^mcp__aem__(aem_(build|build_pages|create_page|clone_section|update|remove|edit_node|auto_correct|rollback|upload_assets|publish)|figma_export_to_dam)$",
+        "matcher": "^mcp__aem__(aem_(apply_plan|build|build_pages|create_page|clone_section|update|remove|edit_node|auto_correct|rollback|upload_assets|publish)|figma_export_to_dam)$",
         "hooks": [
           {
             "type": "command",

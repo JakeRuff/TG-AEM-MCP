@@ -37,7 +37,7 @@ async function callOn(c, name, args = {}) {
   return JSON.parse(text);
 }
 const call = (name, args) => callOn(client, name, args);
-const dry = (parent, components, extra = {}) => call("aem_build", { page: PAGE, parent, components, ...extra });
+const dry = (parent, components, extra = {}) => call("aem_build", { page: PAGE, parent, components, full: true, ...extra });
 const write = (parent, components, extra = {}) => call("aem_build", { page: PAGE, parent, components, dryRun: false, task: TASK, ...extra });
 
 before(async () => {
@@ -54,7 +54,7 @@ test("parallel calls for the same component both get an answer", async () => {
   const [a, b, c] = await Promise.all([
     callOn(cold, "aem_get_component", { resourceType: "wknd/components/title", includeExample: false }),
     callOn(cold, "aem_get_component", { resourceType: "wknd/components/title", includeExample: false }),
-    callOn(cold, "aem_inventory", { page: PAGE }),
+    callOn(cold, "aem_inventory", { page: PAGE, includeFields: true }),
   ]);
   await cold.close();
   assert.equal(a.error, undefined);
@@ -159,7 +159,7 @@ test("styles come from the policy of the container the component goes into", asy
   const ambiguous = await dry("root/container/container", [{ type: "text", text: "<p>q</p>", styles: ["Default"] }]);
   assert.match(ambiguous.errors.join("\n"), /ambiguous: "Styles \/ Default", "Paragraph Size \/ Default"/);
   // a component nested in an authored container uses the nearest template container's mapping
-  const nested = await call("aem_build", { page: LANDING, parent: "root/container", components: [{ type: "container", children: [{ type: "text", text: "<p>q</p>", styles: ["Paragraph Size / Large"] }] }] });
+  const nested = await call("aem_build", { page: LANDING, full: true, parent: "root/container", components: [{ type: "container", children: [{ type: "text", text: "<p>q</p>", styles: ["Paragraph Size / Large"] }] }] });
   assert.equal(nested.valid, true, nested.errors.join("\n"));
   assert.deepEqual(nested.tree[0].tree.text["cq:styleIds"], ["1571085385905"]);
   // Unmapped nested containers inherit the nearest child list, even in a new plan.
@@ -169,7 +169,7 @@ test("styles come from the policy of the container the component goes into", asy
   const forbidden = await dry("root/container/container", [{ type: "container", children: [{ type: "wknd/components/page" }] }]);
   assert.match(forbidden.errors.join(" "), /not allowed in this container/);
 
-  const inv = await call("aem_inventory", { page: PAGE });
+  const inv = await call("aem_inventory", { page: PAGE, includeFields: true, includeStyles: true });
   const mainC = inv.containers.find((c) => c.rel === "root/container/container");
   const textPolicy = inv.stylePolicies[mainC.stylePolicy["wknd/components/text"]];
   assert.match(textPolicy.path, /text\/policy_1570746487640$/);
@@ -182,7 +182,7 @@ test("styles come from the policy of the container the component goes into", asy
 });
 
 test("accordion, tabs and carousel items follow the panel's own policy", async () => {
-  const build = (components) => call("aem_build", { page: LANDING, parent: "root/container", components });
+  const build = (components) => call("aem_build", { page: LANDING, full: true, parent: "root/container", components });
   // WKND's carousel policy allows teasers and images as slides, not Containers
   const carousel = await build([{ type: "carousel", children: [{ type: "teaser", title: "Slide", panelTitle: "One" }, { type: "image", image: ASSET, alt: "x", panelTitle: "Two" }] }]);
   assert.equal(carousel.valid, true, carousel.errors.join("\n"));
@@ -369,7 +369,7 @@ test("runtime form options survive discovery, builds and updates without relaxin
   const mock = await startMockAem({ repo });
   const c = await connect({ AEM_URL: mock.url });
   try {
-    const inventory = await callOn(c, "aem_inventory", { page: PAGE });
+    const inventory = await callOn(c, "aem_inventory", { page: PAGE, types: ["wknd/components/promo"] });
     assert.match(JSON.stringify(inventory.components["wknd/components/promo"]), /from form controls/);
     const rule = { source: "transport", selectedSource: "transport", operands: "eq", dataDropdown: "Rail", showHideData: "Rail", tags: ["a","b"] };
     const question = { type: "promo", heading: "Mode", fields: { name: "transport", items: [{ value: "Rail" }, { value: "Bus" }] } };
@@ -470,4 +470,65 @@ test("two forms can use the same control name without sharing their answer lists
   first.dataDropdown = "Rail";
   validate();
   assert.match(errors.join(" "), /left: dataDropdown/);
+});
+
+test("compact discovery, exact subtree and field reads, inventory refresh and detail fallback", async () => {
+  const page = await call("aem_get_page", { path: BIG_PAGE });
+  assert.equal(page.content, undefined);
+  assert.ok(page.omitted >= 110);
+  assert.equal(page.outline.length, 40);
+  assert.ok((await call("aem_get_page", { path: BIG_PAGE, full: true })).content.root);
+  const section = "root/container/container/teaser_2";
+  const pick = await call("aem_get_page", { path: BIG_PAGE, section, fields: ["jcr:title", "missing", "actions/item0/text"] });
+  assert.deepEqual(pick.values, { "jcr:title": "Teaser 2", "actions/item0/text": "One" });
+  assert.deepEqual(pick.missing, ["missing"]);
+  assert.ok((await call("aem_get_page", { path: PAGE, section: "../bad" })).error);
+  const request = { page: PAGE, container: "root/container/container", types: ["wknd/components/title"] };
+  const inv = await call("aem_inventory", request);
+  assert.equal(inv.containers.length, 1);
+  assert.deepEqual(Object.keys(inv.components), request.types);
+  const repeat = { ...request, knownId: inv.inventoryId };
+  assert.equal((await call("aem_inventory", repeat)).unchanged, true);
+  const container = aem.get(MAIN);
+  container.justAdded = { "sling:resourceType": "wknd/components/text" };
+  try {
+    const changed = await call("aem_inventory", repeat);
+    assert.ok(changed.containers[0].children.includes("justAdded"));
+    assert.notEqual(changed.inventoryId, inv.inventoryId);
+  } finally { delete container.justAdded; }
+  const fields = await call("aem_get_component", { resourceType: request.types[0], fields: ["type", "missing"] });
+  assert.deepEqual(fields.fields.map(f => f.property), ["type"]);
+  assert.deepEqual(fields.missingFields, ["missing"]);
+  assert.equal(fields.example, undefined);
+});
+
+test("review IDs apply once, respect tasks and keep receipts when server markup fails", async () => {
+  const args = { page: PAGE, task: TASK, parent: "root/container/container",
+    components: [{ type: "title", name: "review", title: "First" }], expect: [{ selector: "#absent" }] };
+  const preview = await call("aem_build", args);
+  assert.ok(preview.previewId);
+  assert.equal(preview.tree, undefined);
+  const apply = { task: TASK, previewId: preview.previewId, dryRun: false };
+  assert.ok((await call("aem_apply_plan", { ...apply, task: "other" })).error);
+  assert.ok((await call("aem_apply_plan", { ...apply, dryRun: true })).error);
+  assert.equal(aem.get(MAIN + "/review"), undefined);
+  const saved = await call("aem_apply_plan", apply);
+  assert.equal(saved.readback?.ok, true, JSON.stringify(saved));
+  assert.ok(saved.receipt.id);
+  assert.equal(saved.verification.ok, false);
+  assert.match(saved.verification.errors[0], /absent/);
+  assert.ok((await call("aem_apply_plan", apply)).error);
+  const change = { path: MAIN + "/review", set: { "jcr:title": { expected: "First", value: "Second" } } };
+  const update = () => call("aem_update", { page: PAGE, task: TASK, changes: [change], expect: [{ selector: "body" }] });
+  const stale = await update();
+  const title = aem.get(change.path);
+  title["jcr:title"] = "Other";
+  const refused = await call("aem_apply_plan", { ...apply, previewId: stale.previewId });
+  assert.equal(refused.applied, false);
+  assert.equal(title["jcr:title"], "Other");
+  assert.equal((await update()).previewId, undefined);
+  title["jcr:title"] = "First";
+  const result = await call("aem_apply_plan", { ...apply, previewId: (await update()).previewId });
+  assert.deepEqual(result.verification, { ok: true, assertions: 1 });
+  assert.equal(aem.get(change.path)["jcr:title"], "Second");
 });

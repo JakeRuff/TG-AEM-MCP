@@ -80,7 +80,7 @@ test("create page: dry run by default, then write; refuses outside roots", async
 });
 
 test("inventory resolves containers, groups, dialog fields and styles", async () => {
-  const inv = await call("aem_inventory", { page: PAGE });
+  const inv = await call("aem_inventory", { page: PAGE, includeFields: true, includeStyles: true });
   const main = inv.containers.find((c) => c.rel === "root/container");
   const allowed = inv.allowedSets[main.allowedSet];
   assert.ok(allowed.includes("tg/components/title"));

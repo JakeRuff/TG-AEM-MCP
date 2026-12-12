@@ -138,6 +138,12 @@ Use Node.js 20.18.1 or newer. Visual tools launch an isolated headless Chrome or
 
 Profiles live under `AEM_TASK_DIR/profiles`, keyed by instance, authentication identity, root, template and resolved policies. Refresh learned references after content or CSS deployments. Profile data can include page titles. PNGs are kept under `AEM_TASK_DIR/captures` for a week; samples used by a learned profile are kept until the profile is replaced. Use a private task directory for each author.
 
+### Compact tool responses
+
+The default inventory lists containers and allowed types. Use `types` for selected component details or set both `includeFields` and `includeStyles` to true for all details. Pass the last `inventoryId` as `knownId` on repeated requests. Use `refresh: true` after external template or policy edits. Large page reads return an outline by default. Use `section` and `fields` for targeted reads or `full: true` for complete content.
+
+Successful build and update previews return a session-local ID. After reviewing the preview, call `aem_apply_plan` with the same task, `previewId` and `dryRun: false`. The server retains the latest eight valid previews for up to ten minutes and consumes each ID on the first matching attempt. Include `expect` in the preview to check rendered markup after saving. Inspect failures and receipts before retrying. Use `full: true` for detailed reports.
+
 ### Discovery and recovery
 
 `aem_discover_site` samples typography, colors, spacing, layout and accessible width media queries in Chrome at 1440 and 390 pixels by default. Treat them as observations from the supplied page. Pass `widths: []` for repository data alone. Use `summaryOnly: true` on `aem_render` for capture IDs and wrapper metrics during repeated comparisons. Successful corrections enter the profile only after a fresh render shows improvement across the supplied views with no regression.
