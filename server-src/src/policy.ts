@@ -198,6 +198,22 @@ export class PolicyResolver {
     return out;
   }
 
+  /** The editor walks parent editables for a missing components list. Only the
+   * child allowlist inherits. Keep policyFor local for styles and settings. */
+  async childPolicy(ctx: PageContext, rel: string, direct: ResolvedPolicy | null, panel: boolean) {
+    if (panel || direct?.node.components != null || !ctx.editable) return direct;
+    const parts = rel.split("/").filter(Boolean);
+    while (parts.length > 1) {
+      parts.pop();
+      const ancestor = parts.reduce((node, key) => node?.[key], ctx.content);
+      const type = ancestor?.["sling:resourceType"];
+      if (typeof type !== "string") continue;
+      const policy = await this.policyFor(ctx, parts.join("/"), type);
+      if (policy?.node.components != null) return policy;
+    }
+    return null;
+  }
+
   /** Allowed child resource types from a container policy ('group:' entries expanded). */
   async allowedComponents(policyNode: any): Promise<{ resourceTypes: string[]; groups: string[] }> {
     let entries: string[] = policyNode?.components ?? [];

@@ -10,6 +10,12 @@ Follow verification.md. Read back the changed fields. Check aem_check_page and f
 
 On an uncertain response inspect aem_receipts and current content before any retry. For batches inspect the original jobId. Preview aem_rollback where supported and check for intervening edits. For direct edits preview a new diff against the stored before-values. Report any recovery limits.
 
+## Conditional forms
+
+Inspect the source rows and the controlling fields together. Inventory marks selects populated from form controls or control options. Use the control's authored name and option value, including case. A controller can appear later in the same build. For an update, save changes to the controller first and refresh the dependent plan.
+
+Keep source, operands and the applicable sessionName or dataDropdown along with consistent hidden values. If a binding fails validation, resolve the missing control or unsupported option before writing. Dropping the condition or substituting a shared fragment changes the request. Compare every rule with the rendered markup following verification.md.
+
 ## Example of a small plan
 
 After checking the parent, fields and policy, an aem_build dry run could look like this. Replace every example value with a supported target value.

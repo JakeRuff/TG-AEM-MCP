@@ -18,3 +18,26 @@ test("policy lookup preserves container-specific groups and missing mappings", a
   ]);
   assert.equal(containers[0].groups[0].multiple, true);
 });
+
+test("child policies prefer the closest list and preserve local styles, panels and explicit empty lists", async () => {
+  const resolver = new PolicyResolver({});
+  const nested = { "sling:resourceType": "example/layout" };
+  const ctx = { editable: true, content: { root: { ...nested, inner: nested } } };
+  const policies = {
+    root: { path: "outer", node: { components: ["example/button"] } },
+    "root/inner": { path: "inner", node: { components: ["example/text"] } }
+  };
+  resolver.policyFor = async (_, path) => policies[path];
+  const local = { path: "style-only", node: { "cq:styleGroups": {} } };
+  const empty = { path: "disabled", node: { components: [] } };
+  const lookup = (policy, panel = false) => resolver.childPolicy(ctx, "root/inner/form", policy, panel);
+  assert.equal(await lookup(null), policies["root/inner"]);
+  assert.equal(await lookup(local), policies["root/inner"]);
+  assert.equal(local.node.components, undefined);
+  assert.equal(await lookup(empty), empty);
+  assert.equal(await lookup(null, true), null);
+  delete policies["root/inner"];
+  assert.equal(await lookup(null), policies.root);
+  delete policies.root;
+  assert.equal(await lookup(null), null);
+});

@@ -162,10 +162,12 @@ test("styles come from the policy of the container the component goes into", asy
   const nested = await call("aem_build", { page: LANDING, parent: "root/container", components: [{ type: "container", children: [{ type: "text", text: "<p>q</p>", styles: ["Paragraph Size / Large"] }] }] });
   assert.equal(nested.valid, true, nested.errors.join("\n"));
   assert.deepEqual(nested.tree[0].tree.text["cq:styleIds"], ["1571085385905"]);
-  // the article template maps no policy for nested containers: buildable by full type, with a warning
-  const unmapped = await dry("root/container/container", [{ type: "container", children: [{ type: "wknd/components/title", title: "x" }] }]);
+  // Unmapped nested containers inherit the nearest child list, even in a new plan.
+  const unmapped = await dry("root/container/container", [{ type: "container", children: [{ type: "title", title: "x" }] }]);
   assert.equal(unmapped.valid, true, unmapped.errors.join("\n"));
-  assert.match(unmapped.warnings.join("\n"), /authors cannot add components to it in the editor/);
+  assert.doesNotMatch(unmapped.warnings.join("\n"), /no policy mapping resolved/);
+  const forbidden = await dry("root/container/container", [{ type: "container", children: [{ type: "wknd/components/page" }] }]);
+  assert.match(forbidden.errors.join(" "), /not allowed in this container/);
 
   const inv = await call("aem_inventory", { page: PAGE });
   const mainC = inv.containers.find((c) => c.rel === "root/container/container");
@@ -343,4 +345,129 @@ test("captures older than a week are pruned unless a learned profile refers to t
   const fresh = visual.save(new Uint8Array([1]));
   assert.deepEqual([stale, sample, recent, fresh].map((id) => existsSync(file(id))), [false, true, true, true]);
   assert.ok(existsSync(join(dir, "notes.txt")));
+});
+
+test("runtime form options survive discovery, builds and updates without relaxing static choices", async () => {
+  const repo = wkndSite();
+  const form = (widget, name, attrs = {}) => ({
+    "jcr:primaryType": "nt:unstructured", "sling:resourceType": "granite/ui/components/coral/foundation/form/" + widget,
+    name: "./" + name, ...attrs
+  });
+  const list = (name, items) => form("multifield", name, { composite: true, field: form("container", name, { items }) });
+  const select = (name, value) => form("select", name, { items: { option: { value } } });
+  Object.assign(repo.apps.wknd.components.promo["cq:dialog"].content.items, {
+    name: form("textfield", "name"), itemsList: list("items", { value: form("textfield", "value") }),
+    options: form("multifield", "options", { field: select("options", "compact") }),
+    enabled: form("switch", "enabled", { value: "on", uncheckedValue: "off" }),
+    rules: list("showHideItems", {
+      source: select("source", "clientSession"), selectedSource: form("hidden", "selectedSource"),
+      operands: select("operands", "eq"), dataDropdown: select("dataDropdown", "null"),
+      showHideData: form("textfield", "showHideData"), dataDropdownValue: form("hidden", "dataDropdownValue"),
+      sessionName: form("textfield", "sessionName"), tags: form("textfield", "tags"), hint: form("hidden", "tags@TypeHint", { value: "String[]" })
+    })
+  });
+  const mock = await startMockAem({ repo });
+  const c = await connect({ AEM_URL: mock.url });
+  try {
+    const inventory = await callOn(c, "aem_inventory", { page: PAGE });
+    assert.match(JSON.stringify(inventory.components["wknd/components/promo"]), /from form controls/);
+    const rule = { source: "transport", selectedSource: "transport", operands: "eq", dataDropdown: "Rail", showHideData: "Rail", tags: ["a","b"] };
+    const question = { type: "promo", heading: "Mode", fields: { name: "transport", items: [{ value: "Rail" }, { value: "Bus" }] } };
+    const detail = { type: "promo", name: "extra", heading: "Station", enabled: false, options: ["compact"], showHideItems: [rule] };
+    const build = (changes, dryRun = true) => callOn(c, "aem_build", { page: PAGE, task: TASK, dryRun, parent: "root/container/container", components: [{ ...detail, ...changes }, question] });
+    for (const [changes, error] of [
+      [{ showHideItems: [{ ...rule, source: undefined }] }, /source and operands/],
+      [{ showHideItems: [{ ...rule, source: "unrelated" }] }, /named control/],
+      [{ showHideItems: [{ ...rule, dataDropdown: "Boat" }] }, /authored option/],
+      [{ showHideItems: [{ ...rule, operands: "bogus" }] }, /not an option/],
+      [{ options: ["bogus"] }, /not an option/],
+      [{ fields: { heading: "duplicate" } }, /duplicate field/],
+      [{ fields: { "cq:styleIds": ["unknown"] } }, /not a dialog field/],
+    ]) assert.match((await build(changes)).errors.join(" "), error);
+    const session = await build({ showHideItems: [{ source: "clientSession", sessionName: "state", operands: "eq", showHideData: "Ohio" }] });
+    assert.equal(session.valid, true, JSON.stringify(session.errors));
+    const preview = await build({});
+    assert.equal(preview.valid, true, JSON.stringify(preview.errors));
+    const result = await build({}, false);
+    assert.equal(result.readback?.ok, true, JSON.stringify(result));
+    const path = MAIN + "/extra";
+    assert.equal(mock.get(path).enabled, "off");
+    assert.deepEqual(mock.get(path).showHideItems.item0.tags, ["a","b"]);
+    const change = (v, dryRun) => callOn(c, "aem_update", { page: PAGE, task: TASK, dryRun, changes: [{ path, set: {
+      showHideItems: { expected: [rule], value: [{ ...rule, dataDropdown: v, showHideData: v }] }
+    } }] });
+    assert.equal((await change("Boat", true)).results[0].action, "refused");
+    assert.equal((await change("Bus", true)).results[0].action, "would update");
+    assert.equal((await change("Bus", false)).results[0].readback, "ok");
+    assert.equal(mock.get(path).showHideItems.item0.dataDropdown, "Bus");
+  } finally {
+    await c.close();
+    mock.close();
+  }
+});
+
+test("HTTP 200 with missing classes or conditions fails explicit render checks", async () => {
+  const page = aem.get(PAGE);
+  const original = page.testHtml;
+  try {
+    page.testHtml = '<main class="card" data-show-hide-condition=" [[ options~~transport ]]operand~~eq]] value~~Rail [[ "></main>';
+    const condition = { kind: "options", name: "transport", operand: "eq", value: "Rail" };
+    const check = assertion => call("aem_check_page", { path: PAGE, expect: [{ selector: "main", ...assertion }] });
+    assert.equal((await check({ classes: ["card"], condition })).ok, true);
+    for (const invalid of [{ classes: ["wrong"] }, { count: 2 }, { condition: { ...condition, value: "R" } }]) {
+      assert.equal((await check(invalid)).ok, false);
+    }
+    page.testHtml = '<main class="card"></main>';
+    assert.equal((await check({ condition })).ok, false);
+  } finally {
+    if (original === undefined) delete page.testHtml;
+    else page.testHtml = original;
+  }
+});
+
+test("fragment references require variations and expose their template for review", async () => {
+  const { checkReferences, convertField, newSink } = await import("../dist/plan.js");
+  const check = async (path, type) => {
+    const sink = newSink();
+    convertField({ widget: "pathfield" }, "fragmentVariationPath", path, sink, "fragment");
+    await checkReferences({ getJson: async p => {
+      assert.equal(p, path + "/jcr:content");
+      return { "sling:resourceType": type, "cq:template": "/conf/example/template" };
+    } }, sink);
+    return sink;
+  };
+  const path = "/content/experience-fragments/site/nav/master";
+  assert.equal((await check(PAGE, "site/page")).errors.length, 1);
+  assert.equal((await check(path, "site/page")).errors.length, 1);
+  const valid = await check(path, "site/xfpage");
+  assert.deepEqual(valid.errors, []);
+  assert.match(valid.warnings[0], /conf\/example\/template/);
+});
+
+test("swatches respect policy enforcement and case", async () => {
+  const { checkSwatches, newSink } = await import("../dist/plan.js");
+  for (const [color, only, errors, warnings] of [["#ABC",true,0,0],["#aabbcc",true,0,0],["#fff","true",1,0],["#fff",false,0,1],["oops",false,1,0]]) {
+    const sink = newSink();
+    checkSwatches([{ widget: "colorfield", property: "color" }], { color }, { allowedColorSwatches: ["#abc"], backgroundColorSwatchesOnly: only }, sink, "test");
+    assert.deepEqual([sink.errors.length, sink.warnings.length], [errors, warnings]);
+  }
+});
+
+test("two forms can use the same control name without sharing their answer lists", async () => {
+  const { checkConditions } = await import("../dist/conditions.js");
+  const form = (value, row) => ({
+    "sling:resourceType": "example/form/container",
+    field: { "sling:resourceType": "example/form/options", name: "mode", items: { item0: { value } } },
+    detail: { showHideItems: { item0: row } }
+  });
+  const first = { source: "mode", operands: "eq", dataDropdown: "Air" };
+  const second = { ...first, dataDropdown: "Rail" };
+  const page = { left: form("Air", first), right: form("Rail", second) };
+  const errors = [];
+  const validate = () => checkConditions([{ row: first, where: "left" }, { row: second, where: "right" }], [page], errors);
+  validate();
+  assert.deepEqual(errors, []);
+  first.dataDropdown = "Rail";
+  validate();
+  assert.match(errors.join(" "), /left: dataDropdown/);
 });

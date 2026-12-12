@@ -1,10 +1,11 @@
+import { formScope, checkConditions } from "./conditions.js";
 import { renameSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { AemClient, AemError } from "./aem.js";
 import { ComponentRegistry } from "./dialog.js";
 import { PolicyResolver } from "./policy.js";
-import { BuildPlan, Compiled, PlanCompiler, checkReferences, convertField, getDeep, newSink } from "./plan.js";
+import { BuildPlan, Compiled, PlanCompiler, checkSwatches, checkReferences, convertField, getDeep, newSink } from "./plan.js";
 import { trimJcr } from "./jcr.js";
 
 export interface Receipt {
@@ -292,7 +293,7 @@ export class Builder {
       receipt: { task, id: receipt.id, file },
       editorUrl: `${this.aem.cfg.url}/editor.html${c.page}.html`,
       next: receipt.readback.ok
-        ? "Verify with fresh aem_render captures at the agreed widths, without preview edits."
+        ? "Readback checks stored fields only. Run aem_check_page with expected markup, then verify with fresh aem_render captures at the agreed widths, without preview edits."
         : "Inspect the receipt and current page before retrying. Content may already exist.",
     };
   }
@@ -422,6 +423,11 @@ export class Builder {
             entry.after["cq:styleIds"] = val.ids;
           }
         }
+        if (fields.some(f => f.widget === "colorfield" && Object.hasOwn(entry.after, f.property))) {
+          const policy = await this.policies.policyFor(ctx, rel, rt);
+          checkSwatches(fields, entry.after, policy?.node, sink, ch.path);
+        }
+        checkConditions(sink.conditions, [formScope(ctx.content, rel)], sink.errors);
         await checkReferences(this.aem, sink);
 
         if (sink.errors.length) {
@@ -454,10 +460,11 @@ export class Builder {
         await this.aem.postParams(ch.path, pairs);
 
         const readback = await this.aem.getJson(ch.path, "infinity");
+        if (sink.conditions.length) sink.warnings.push("Verify saved conditions in aem_check_page and exercise the affected controls.");
         const mismatches = checks.map((c) => c(readback)).filter((m): m is string => !!m);
         receipt.readback.mismatches.push(...mismatches);
         receipt.updates.push(entry);
-        results.push({ path: ch.path, action: "updated", readback: mismatches.length ? mismatches : "ok" });
+        results.push({ path: ch.path, action: "updated", warnings: sink.warnings, readback: mismatches.length ? mismatches : "ok" });
       } catch (e: any) {
         const msg = e instanceof Error ? e.message : String(e);
         if (wrote) {

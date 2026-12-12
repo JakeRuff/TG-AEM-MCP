@@ -5,3 +5,5 @@
 3. For a new section inspect an approved same-template example via aem_get_component with exampleRoot. Prefer one component whose dialog owns the content, image and actions. Preserve authored fields, repeated items and dynamic values. A screenshot only illustrates one state.
 4. For a larger site use aem_discover_site with the agreed root and page, aem_learn_patterns on selected references, then aem_find_similar. Verify each match against the current inventory before previewing aem_clone_section.
 5. Identify the least invasive fix. Distinguish a missing field value, unavailable policy option, missing deployed CSS and missing component behavior. Describe the smallest unsupported requirement and continue independent work.
+
+A container can have a null policy and still accept children. Use its allowedSet for placement. When allowedChildrenPolicy appears, it identifies the ancestor supplying the list. Resolve styles and settings separately on the component itself. If two allowed types share a short name, use the full resource type from inventory.

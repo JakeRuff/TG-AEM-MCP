@@ -1,6 +1,7 @@
+import { formScope, checkConditions, isConditionList, type Condition } from "./conditions.js";
 import { AemClient } from "./aem.js";
 import { ComponentRegistry, FieldSchema } from "./dialog.js";
-import { PageContext, PolicyResolver } from "./policy.js";
+import { PageContext, PolicyResolver, ResolvedPolicy } from "./policy.js";
 import { checkRte } from "./rte.js";
 import { nodeName } from "./jcr.js";
 
@@ -36,17 +37,19 @@ export interface Compiled {
 }
 
 export interface Sink {
+  conditions: Condition[];
   errors: string[];
   warnings: string[];
   links: string[];
   assets: string[];
+  fragments: string[];
   spanClasses: string[];
 }
 
-export const newSink = (): Sink => ({ errors: [], warnings: [], links: [], assets: [], spanClasses: [] });
+export const newSink = (): Sink => ({ conditions: [], errors: [], warnings: [], links: [], assets: [], fragments: [], spanClasses: [] });
 
 const RESERVED = new Set(["type", "name", "styles", "children", "fields"]);
-const SYSTEM_PROPS = new Set(["id", "cq:panelTitle", "cq:styleIds", "jcr:primaryType", "sling:resourceType"]);
+const SYSTEM_PROPS = new Set(["id", "cq:panelTitle"]);
 const ALIASES: Record<string, string[]> = {
   title: ["jcr:title"],
   description: ["jcr:description"],
@@ -100,12 +103,14 @@ export function convertField(schema: FieldSchema | undefined, prop: string, valu
           sink.errors.push(`${where}: ${prop}[${i}].${k} is not a field of this multifield (fields: ${schema.subfields?.map((f) => f.property).join(", ")}).`);
           continue;
         }
-        const cv = convertField(sub, k, v, sink, `${where} ${prop}[${i}]`);
+        const runtime = sub.runtimeBinding;
+        const cv = convertField(runtime ? { ...sub, options: undefined } : sub, k, v, sink, `${where} ${prop}[${i}]`);
         if (cv !== undefined && cv !== null && cv !== "") setDeep(item, k, cv);
       }
       for (const sub of schema.subfields ?? []) {
         if (sub.required && !sub.conditional && getDeep(item, sub.property) === undefined) sink.errors.push(`${where}: ${prop}[${i}].${sub.property} is required.`);
       }
+      if (isConditionList(schema)) sink.conditions.push({ row: item, where: `${where} ${prop}[${i}]` });
       node[`item${i}`] = item;
     });
     return node;
@@ -116,9 +121,14 @@ export function convertField(schema: FieldSchema | undefined, prop: string, valu
     }
   };
   if (schema.multi) {
-    const out = (Array.isArray(value) ? value : [value]).map(String);
+    const values = Array.isArray(value) ? value : [value];
+    if (values.some(v => v == null || typeof v === "object")) {
+      sink.errors.push(`${where}: ${prop} needs a list of scalar values.`);
+      return undefined;
+    }
+    const out = values.map(String);
     out.forEach(checkOption);
-    if (PATH_WIDGET.test(schema.widget)) out.forEach((v) => collectRef(schema, prop, v, sink, where));
+    out.forEach((v) => collectRef(schema, prop, v, sink, where));
     return out;
   }
   if (schema.checkbox) {
@@ -132,10 +142,13 @@ export function convertField(schema: FieldSchema | undefined, prop: string, valu
     sink.errors.push(`${where}: ${prop} takes a single value.`);
     return undefined;
   }
-  if (schema.typeHint === "Boolean") return value === true || value === "true";
+  if (schema.typeHint === "Boolean") {
+    if (typeof value !== "boolean" && value !== "true" && value !== "false") sink.errors.push(`${where}: ${prop} needs true or false.`);
+    return value === true || value === "true";
+  }
   if (schema.widget === "numberfield" || schema.typeHint === "Long" || schema.typeHint === "Double" || schema.typeHint === "Decimal") {
     const n = Number(value);
-    if (value === "" || Number.isNaN(n)) {
+    if (!(typeof value === "number" || (typeof value === "string" && value.trim())) || !Number.isFinite(n) || (schema.typeHint === "Long" && !Number.isSafeInteger(n))) {
       sink.errors.push(`${where}: ${prop} must be a number.`);
       return undefined;
     }
@@ -159,6 +172,11 @@ export function convertField(schema: FieldSchema | undefined, prop: string, valu
 
 function collectRef(schema: FieldSchema, prop: string, str: string, sink: Sink, where: string) {
   const leaf = prop.split("/").pop()!;
+  if (leaf === "fragmentVariationPath" && str) {
+    if (!/^\/content\/experience-fragments\/(?:[^/?#]+\/)+[^/?#]+$/.test(str)) sink.errors.push(where + ": expected an Experience Fragment variation path.");
+    else sink.fragments.push(str);
+    return;
+  }
   const isAsset = leaf === "fileReference" || schema.widget === "fileupload" || str.startsWith("/content/dam/");
   if (PATH_WIDGET.test(schema.widget) || /(link|url|href)$/i.test(leaf) || isAsset) {
     if (/^\s*(javascript|data|vbscript):/i.test(str)) sink.errors.push(`${where}: unsafe link in ${prop}.`);
@@ -213,18 +231,20 @@ export class PlanCompiler {
 
     let allowed: string[] | null = null;
     let parentIsPanel = false;
+    let childPolicy: ResolvedPolicy | null = null;
     if (parentRt) {
       const parentComp = await this.registry.component(parentRt);
       if (parentComp && !parentComp.isContainer) errors.push(`Parent ${parentPath} (${parentRt}) is not a container.`);
       parentIsPanel = await this.isPanelContainer(parentRt);
       const pol = await this.policies.policyFor(ctx, parentRel, parentRt);
-      if (pol) allowed = (await this.policies.allowedComponents(pol.node)).resourceTypes;
+      childPolicy = await this.policies.childPolicy(ctx, parentRel, pol, parentIsPanel);
+      if (childPolicy) allowed = (await this.policies.allowedComponents(childPolicy.node)).resourceTypes;
       else warnings.push(ctx.editable ? `No policy mapping found for ${parentRel} (none exists, or the AEM account cannot read the template's policies); allowed components could not be checked.` : `Static template (${ctx.template}); allowed components come from the design and were not checked.`);
       if (parentIsPanel && allowed && !allowed.length) allowed = null;
     }
 
-    if (allowed && parentRt) {
-      const policy = await this.policies.policyFor(ctx, parentRel, parentRt);
+    if (allowed && childPolicy) {
+      const policy = childPolicy;
       for (const type of new Set(plan.components.map(c => c.type))) {
         const rt = type.replace(/^\/(apps|libs)\//, "");
         if (!policy || !rt.includes("/") || allowed.includes(rt)) continue;
@@ -245,6 +265,7 @@ export class PlanCompiler {
       if (r) nodes.push(r);
     }
     if (count.n > this.limit) errors.push(`Plan has ${count.n} components; the limit is ${this.limit}. Split it.`);
+    checkConditions(sink.conditions, [formScope(ctx.content, parentRel), ...nodes.map(n => n.tree)], errors);
     await checkReferences(this.aem, sink);
 
     return {
@@ -322,12 +343,15 @@ export class PlanCompiler {
     const tree: any = { "jcr:primaryType": "nt:unstructured", "sling:resourceType": rt };
     if (pc[responsiveGrid]) tree["cq:responsive"] = pc[responsiveGrid];
     const acknowledged = new Set<string>(); // fields the plan sets to null on purpose
+    const seen = new Set<string>();
     for (const [key, value] of fieldEntries(pc)) {
       let prop = key;
       if (!byProp.has(key) && !SYSTEM_PROPS.has(key)) {
         const alias = ALIASES[key]?.find((a) => byProp.has(a) || SYSTEM_PROPS.has(a));
         if (alias) prop = alias;
       }
+      if (seen.has(prop)) errors.push(`${label}: duplicate field "${prop}".`);
+      seen.add(prop);
       const schema = byProp.get(prop);
       if (!schema && !SYSTEM_PROPS.has(prop)) {
         errors.push(`${label}: "${key}" is not a dialog field (fields: ${fields.map((f) => f.property).join(", ") || "none"}).`);
@@ -378,6 +402,7 @@ export class PlanCompiler {
 
     // styles
     const policy = await this.policies.policyFor(ctx, rel, rt);
+    checkSwatches(fields, tree, policy?.node, sink, label);
     if (pc.styles?.length) {
       if (!policy) errors.push(`${label}: styles requested but the template maps no policy for ${rt} here.`);
       else {
@@ -393,9 +418,13 @@ export class PlanCompiler {
         errors.push(`${label}: ${rt} is not a container and cannot have children.`);
       } else {
         const isPanel = await this.isPanelContainer(rt);
-        let childAllowed: string[] | null = policy ? (await this.policies.allowedComponents(policy.node)).resourceTypes : null;
+        // New ancestors are absent from ctx.content. Carry their effective list
+        // down the plan, including explicit empty restrictions.
+        let childAllowed = policy?.node.components != null
+          ? (await this.policies.allowedComponents(policy.node)).resourceTypes
+          : isPanel ? null : allowed;
         if (isPanel && childAllowed && !childAllowed.length) childAllowed = null;
-        if (!childAllowed && !isPanel) warnings.push(`${label}: the template maps no policy for ${rt} here, so its children were not checked and authors cannot add components to it in the editor.`);
+        if (!childAllowed && !isPanel) warnings.push(`${label}: no policy mapping resolved for ${rt} here. Verify allowed children in the editor.`);
         const childNames = new Set<string>();
         for (const [i, child] of pc.children.entries()) {
           const cw = `${where}.children[${i}]`;
@@ -409,8 +438,38 @@ export class PlanCompiler {
   }
 }
 
+export function checkSwatches(fields: FieldSchema[], values: Record<string, unknown>, policy: any, sink: Sink, where: string) {
+  const normalize = (value: unknown) => String(value).toLowerCase().replace(/^#(.)(.)(.)$/, "#$1$1$2$2$3$3");
+  const swatches = [policy?.allowedColorSwatches ?? []].flat().map(normalize);
+  for (const field of fields) {
+    if (field.widget !== "colorfield") continue;
+    const value = values[field.property] ?? getDeep(values, field.property);
+    if (!value) continue;
+    if (!/^#(?:[a-f0-9]{3}|[a-f0-9]{6})$/i.test(String(value))) {
+      sink.errors.push(where + ": expected a hex color for " + field.property);
+    } else if (swatches.length && !swatches.includes(normalize(value))) {
+      const messages = String(policy.backgroundColorSwatchesOnly) === "true" ? sink.errors : sink.warnings;
+      messages.push(where + ": " + field.property + " is outside the policy swatches (" + swatches.join(", ") + ").");
+    }
+  }
+}
+
 /** Assets and internal links a plan refers to must exist. */
 export async function checkReferences(aem: AemClient, sink: Sink) {
+  for (const path of new Set(sink.fragments)) {
+    try {
+      const content = await aem.getJson(path + "/jcr:content", 0);
+      const type = String(content["sling:resourceType"] ?? "");
+      if (!/\/xfpage$/.test(type) && !content["cq:xfVariantType"]) {
+        sink.errors.push("Expected an Experience Fragment variation at " + path);
+      } else {
+        sink.warnings.push("Confirm shared fragment compatibility: " + path + " uses " + (content["cq:template"] ?? type));
+      }
+    } catch (err) {
+      if ((err as { status?: number }).status !== 404) throw err;
+      sink.errors.push("Experience Fragment variation not found: " + path);
+    }
+  }
   for (const a of new Set(sink.assets)) if (!(await aem.exists(a))) sink.errors.push(`Asset not found in DAM: ${a}`);
   for (const l of new Set(sink.links)) {
     if (l.startsWith("/content/")) {

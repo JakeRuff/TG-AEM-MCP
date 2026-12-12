@@ -1,3 +1,4 @@
+import { isConditionList } from "./conditions.js";
 import { AemClient, AemError } from "./aem.js";
 
 export interface FieldSchema {
@@ -11,6 +12,7 @@ export interface FieldSchema {
   options?: { value: string; text?: string }[];
   /** AEM fills the options at render time through a datasource, usually from the policy */
   dynamicOptions?: boolean;
+  runtimeBinding?: "form controls" | "control options";
   multi?: boolean; // non-composite multifield or multi-select → String[]
   composite?: boolean; // composite multifield → child node with item0..n
   subfields?: FieldSchema[];
@@ -155,7 +157,10 @@ export class ComponentRegistry {
 
   /** Absolute include paths are read as given; relative ones resolve like resource types, /apps before /libs. */
   private async readInclude(path: string): Promise<any | undefined> {
-    for (const candidate of path.startsWith("/") ? [path] : [`/apps/${path}`, `/libs/${path}`]) {
+    const normalized = path.replace(/(^|\/)cq:dialog(?=\/|$)/g, "$1_cq_dialog");
+    const candidates = normalized.startsWith("/") ? [normalized] : [`/apps/${normalized}`, `/libs/${normalized}`];
+    if (candidates[0].startsWith("/apps/")) candidates.unshift("/mnt/override" + candidates[0]);
+    for (const candidate of candidates) {
       try {
         return await this.aem.getJson(candidate, "infinity");
       } catch {
@@ -208,9 +213,23 @@ export class ComponentRegistry {
           const sub = new Map<string, FieldSchema>();
           const subHints = new Map<string, string>();
           for (const child of childNodes(f)) await this.collect(child, sub, { tabs: [], conditional: false, includes: cx.includes, lenientNames: true }, subHints);
-          for (const [p, h] of subHints) if (sub.has(p)) sub.get(p)!.typeHint = h;
+          for (const [p, h] of subHints) {
+            const nested = sub.get(p);
+            if (!nested) continue;
+            nested.typeHint = h;
+            if (h.endsWith("[]") && !nested.composite) nested.multi = true;
+          }
           schema.subfields = [...sub.values()];
-        } else schema.multi = true;
+          if (isConditionList(schema)) {
+            sub.get("source")!.runtimeBinding = "form controls";
+            sub.get("dataDropdown")!.runtimeBinding = "control options";
+          }
+        } else {
+          const inner = describe(f, prop, tabs, conditional);
+          schema.multi = true;
+          schema.options = inner.options;
+          schema.dynamicOptions = inner.dynamicOptions;
+        }
         acc.set(prop, schema);
       }
       return;
@@ -282,7 +301,7 @@ function describe(node: any, property: string, tabs: string[], conditional: bool
     description: node.fieldDescription,
     tab: tabs.join(" > ") || undefined,
   };
-  if (widget === "checkbox") {
+  if (widget === "checkbox" || widget === "switch") {
     schema.checkbox = { value: String(node.value ?? "true"), uncheckedValue: node.uncheckedValue !== undefined ? String(node.uncheckedValue) : undefined };
   } else if (widget === "hidden") {
     if (node.value !== undefined && String(node.value) !== "") schema.hiddenValue = String(node.value);

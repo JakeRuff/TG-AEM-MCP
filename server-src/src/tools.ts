@@ -1,3 +1,4 @@
+import { markupChecks, verifyMarkup } from "./markup.js";
 import { Batch } from "./batch.js";
 import { Correction, correction } from "./correction.js";
 import { load } from "cheerio";
@@ -38,9 +39,16 @@ const taskArg = z.string().default("default").describe("Task id; receipts and ev
 function sig(f: FieldSchema): string {
   let s = `${f.property}:${f.widget}`;
   if (f.required) s += f.conditional ? "!?" : "!";
-  if (f.options) s += `[${f.options.map((o) => o.value).join("|")}]${f.dynamicOptions ? "~" : ""}`;
+  if (f.runtimeBinding) s += "[from " + f.runtimeBinding + "]";
+  else if (f.options) s += `[${f.options.map((o) => o.value).join("|")}]${f.dynamicOptions ? "~" : ""}`;
   else if (f.dynamicOptions) s += "[options from policy]";
-  if (f.subfields) s += `{${f.subfields.map((x) => x.property + (x.required ? "!" : "")).join(",")}}`;
+  if (f.subfields) {
+    const parts = f.subfields.map(x => {
+      if (x.options || x.runtimeBinding || x.subfields || x.dynamicOptions) return sig(x);
+      return x.property + (x.required ? x.conditional ? "!?" : "!" : "");
+    });
+    s += "{" + parts.join(",") + "}";
+  }
   return s;
 }
 
@@ -55,6 +63,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   const source = cfg.source ? new AemClient(cfg.source, undefined, "source") : undefined;
   const registry = new ComponentRegistry(target);
   const policies = new PolicyResolver(target);
+  const isPanel = (chain: string[]) => chain.some(rt => /^core\/wcm\/components\/(accordion|tabs|carousel)\//.test(rt));
   const builder = new Builder(target, registry, policies, cfg.taskDir, cfg.limits);
   const editor = new NodeEditor(new AemClient(cfg.target, { allowedRoots: cfg.nodeRoots }), builder, () => {
     registry.clear();
@@ -357,8 +366,10 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
           const c = typeof rt === "string" ? await registry.component(rt) : null;
           if (c?.isContainer) {
             const pol = await policies.policyFor(ctx, r, rt);
-            const allowed = pol ? await policies.allowedComponents(pol.node) : null;
+            const childPolicy = await policies.childPolicy(ctx, r, pol, isPanel(c.chain));
+            const allowed = childPolicy ? await policies.allowedComponents(childPolicy.node) : null;
             const entry: any = { rel: r, resourceType: rt, children: Object.keys(v).filter((x) => v[x] && typeof v[x] === "object" && !Array.isArray(v[x])), policy: pol?.path ?? null };
+            if (childPolicy && childPolicy !== pol) entry.allowedChildrenPolicy = childPolicy.path;
             if (!allowed) entry.allowed = ctx.editable ? "unknown (no policy mapping found here: none exists, or the AEM account cannot read the template's policies)" : "unknown (static template)";
             else {
               const sigKey = allowed.resourceTypes.join("|");
@@ -377,7 +388,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
                 }
                 if (!components[art]) {
                   const e: any = { title: info.title, group: info.group, container: info.isContainer || undefined };
-                  if (["accordion", "tabs", "carousel"].some((n) => info.chain.some((x) => x.startsWith(`core/wcm/components/${n}/`)))) e.panels = "check the panel policy for allowed items; use Containers when unmapped and supply panelTitle";
+                  if (isPanel(info.chain)) e.panels = "check the panel policy for allowed items; use Containers when unmapped and supply panelTitle";
                   if (includeFields) e.fields = (await registry.fields(art)).map(sig);
                   components[art] = e;
                 }
@@ -434,9 +445,15 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         exampleRoot ??= ctx.page;
         const describe = async (rel: string) => {
           const pol = await policies.policyFor(ctx, `${rel}/__new__`, info.resourceType);
-          if (!pol) return { container: rel, policy: null };
-          const d: any = { container: rel, policy: pol.path, title: pol.node["jcr:title"], styles: policies.styleGroups(pol.node), settings: policies.settings(pol.node) };
-          if (info.isContainer) d.allowedChildren = await policies.allowedComponents(pol.node);
+          const d: any = { container: rel, policy: pol?.path ?? null };
+          if (pol) Object.assign(d, { title: pol.node["jcr:title"], styles: policies.styleGroups(pol.node), settings: policies.settings(pol.node) });
+          if (info.isContainer) {
+            const childPolicy = await policies.childPolicy(ctx, `${rel}/__new__`, pol, isPanel(info.chain));
+            if (childPolicy) {
+              d.allowedChildren = await policies.allowedComponents(childPolicy.node);
+              if (childPolicy !== pol) d.allowedChildrenPolicy = childPolicy.path;
+            }
+          }
           return d;
         };
         if (container) out.policy = await describe(container.replace(/^jcr:content\/?/, "").replace(/\/$/, ""));
@@ -769,15 +786,16 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     "aem_check_page",
     {
       title: "Server-side render check",
-      description: "Fetch the page with wcmmode=disabled and report HTTP status, title and server-side include errors. Not a visual check — use the browser tools for layout, images and overflow.",
-      inputSchema: { path: z.string(), instance: instanceArg },
+      description: "Check server HTML for include errors and optional expected CSS selector counts, wrapper classes and data-show-hide-condition tuples. Select the wrapper carrying the attribute. Does not execute client JS.",
+      inputSchema: { path: z.string(), instance: instanceArg, expect: markupChecks.optional() },
     },
-    wrap(async ({ path, instance }: { path: string; instance: "target" | "source" }) => {
+    wrap(async ({ path, instance, expect }: { path: string; instance: "target" | "source"; expect?: z.infer<typeof markupChecks> }) => {
       const c = pick(instance);
       const p = path.replace(/\.html$/, "");
       const { status, text } = await c.getText(`${p}.html`, "wcmmode=disabled");
       const errors = [...text.matchAll(/(Error (?:during include|while processing)[^<]{0,200}|[a-zA-Z.]+(?:Exception|Error):[^<]{0,200})/g)].map((m) => m[1].trim());
-      return { status, ok: status >= 200 && status < 300 && !errors.length, title: text.match(/<title>([\s\S]*?)<\/title>/i)?.[1]?.trim(), bytes: Buffer.byteLength(text), errors: [...new Set(errors)].slice(0, 20), previewUrl: `${c.cfg.url}${p}.html?wcmmode=disabled` };
+      if (expect) errors.push(...verifyMarkup(text, expect));
+      return { status, assertions: expect?.length ?? 0, ok: status >= 200 && status < 300 && !errors.length, title: text.match(/<title>([\s\S]*?)<\/title>/i)?.[1]?.trim(), bytes: Buffer.byteLength(text), errors: [...new Set(errors)].slice(0, 20), previewUrl: `${c.cfg.url}${p}.html?wcmmode=disabled` };
     })
   );
 
