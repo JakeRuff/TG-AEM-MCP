@@ -37,7 +37,7 @@ export class AemClient {
 
   constructor(public readonly cfg: AemInstanceConfig, private guard?: WriteGuard, public readonly label = "target") {}
 
-  private authHeaders(): Record<string, string> {
+  authHeaders(): Record<string, string> {
     if (this.cfg.cookie) return { Cookie: this.cfg.cookie };
     if (this.cfg.token) return { Authorization: `Bearer ${this.cfg.token}` };
     if (this.cfg.user) {

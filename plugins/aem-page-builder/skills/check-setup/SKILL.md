@@ -13,4 +13,4 @@ Run `aem_info` on the aem server and report in a short list:
 - **Task folder and recipes**: where receipts go, and whether the team recipes were found (they are picked up from `agents/aem/recipes` in the open project).
 - **Source instance and Figma token**: configured or not; both are optional.
 
-If the aem server's tools are not available at all, tell the user to open `/mcp` and check that the plugin's `aem` server is enabled and shows Connected, and that Node.js 18 or newer is installed.
+If the aem server's tools are not available at all, tell the user to open `/mcp` and check that the plugin's `aem` server is enabled and shows Connected, and that Node.js 20.18.1 or newer is installed.

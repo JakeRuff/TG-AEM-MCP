@@ -48,7 +48,7 @@ Reads then run without prompts and every write asks first. A dry run of a write 
 
 ## Each developer
 
-**Needs:** Node.js 18 or newer (`node -v`), the Claude Code VS Code extension, and an AEM author account that is not admin.
+**Needs:** Node.js 20.18.1 or newer (`node -v`), the Claude Code VS Code extension, and an AEM author account that is not admin.
 
 1. **Open TGAEM-Styles in VS Code** and start a Claude Code conversation. Claude Code offers the team marketplace and plugin from the repo's settings; accept both.
 2. **No prompt?** Type `/plugins` in the prompt box, add the marketplace `JakeRuff/TG-AEM-MCP` (or its git URL), then install **AEM 6.5 Page Builder**.
@@ -92,7 +92,7 @@ Claude always shows the dry run first. Approve the write when the plan looks rig
 | 401 or 403 | Wrong user or password, or the account lacks rights on that path |
 | "redirected … expired session" | The login-token cookie expired. Paste a fresh one |
 | Writes refused "outside AEM_ALLOWED_ROOTS" | Add the path to Writable paths |
-| The aem tools are missing | Type `/mcp` and check the plugin's `aem` server shows Connected. If it shows Failed, check `node -v` is 18 or newer |
+| The aem tools are missing | Type `/mcp` and check the plugin's `aem` server shows Connected. If it shows Failed, check `node -v` is 20.18.1 or newer |
 
 ## Updating
 
@@ -119,3 +119,29 @@ Use the narrowest paths that fit your work. Direct edits bypass component dialog
 4. Check `readback.ok` and the receipt before retrying. To restore a previous value, preview a new edit using the recorded value.
 
 The tool sets direct properties on existing nodes. It accepts strings, booleans, numbers and nonempty arrays of strings. Arrays replace the entire property. It excludes node deletion, property deletion, protected fields and binary data. Use `aem_upload_assets` for files.
+
+## Site profiles and visual checks
+
+Use Node.js 20.18.1 or newer. Visual tools launch an isolated headless Chrome or Chromium on the MCP machine. The plugin checks standard installation paths. For a custom location set `AEM_CHROME_PATH` to the browser executable in the MCP process environment. The browser uses the configured AEM author credentials on the author origin. Its requests are limited to GET. Interactive sign-in and POST-dependent widgets need separate checks.
+
+1. Run `aem_discover_site` with a root you authorize and a representative page. Review its page candidates, template, mapped policies, DAM folders and components. Use `aem_inventory` to check dialogs and allowed components.
+2. Run `aem_learn_patterns` on selected reference pages. To include screenshots and computed styles, pair each relative component path with its unique rendered CSS selector. Example arguments follow.
+
+   ```json
+   {
+     "siteRoot": "/content/example/en",
+     "page": "/content/example/en/home",
+     "references": ["/content/example/en/about"],
+     "samples": [
+       {"page":"/content/example/en/about","section":"root/main/hero","selector":"main .hero","width":1440}
+     ]
+   }
+   ```
+
+3. Run `aem_find_similar` with the same root and page plus a keyword `query` or a `reference` capture ID from `figma_preview` or `aem_render`. Visual search ranks sampled sections by pixel difference. Use matching crop and scale. Keyword search uses authored names, types, styles, headings and child types.
+4. Preview `aem_clone_section` with the target page, siteRoot, reference page, relative section and destination parent. Check the proposed native tree, links, images and form settings. It reconstructs dialog fields and child components, skips HTML IDs and resolves styles under target policies. Custom repository properties and responsive grids may need separate edits.
+5. Inspect a section with `aem_inspect_styles`. Use `aem_snapshot` for a before-image. Run `aem_render` with a unique CSS selector at the reference widths. The default widths are 1440, 768 and 390. Compare two capture IDs with `aem_compare_visual`. Zero error means identical RGBA pixels. Check the screenshots for meaningful differences.
+6. Preview `aem_auto_correct` with page, relative section, stable wrapper selector, width, reference capture ID and up to 12 complete arrays of candidate policy styles. Each trial changes browser classes locally. To apply a reviewed improvement pass the winning `best.ids` as `approvedStyles` with `dryRun: false`. Check the new capture and other widths. Repeat for unresolved sections as needed. The tool targets style changes only.
+7. Preview `aem_rollback` with the task and build or successful update receipt ID. An optional snapshot ID checks the baseline of a single component update. The tool skips conflicting values. Direct node edits, uploads and publishing have separate recovery procedures.
+
+Profiles live under `AEM_TASK_DIR/profiles`, keyed by instance, configured username, root, template and resolved policies. Refresh learned references after content or CSS deployments. Profile data can include page titles. PNGs persist under `AEM_TASK_DIR/captures`. Use a private task directory for each author.

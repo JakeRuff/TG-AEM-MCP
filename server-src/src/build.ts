@@ -9,7 +9,7 @@ import { trimJcr } from "./jcr.js";
 
 export interface Receipt {
   id: string;
-  kind: "build" | "update" | "page" | "node";
+  kind: "build" | "update" | "page" | "node" | "snapshot";
   task: string;
   createdAt: string;
   target: string;
@@ -77,7 +77,7 @@ export function sameTree(a: any, b: any): string[] {
 }
 
 /** Multifield rows in order, without node names or node types (authors' rows are not always item0..n). */
-function rows(node: any): any[] {
+export function rows(node: any): any[] {
   if (!isNode(node)) return [];
   return Object.values(node)
     .filter(isNode)

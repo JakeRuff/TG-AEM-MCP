@@ -9,7 +9,10 @@ import type { Config } from "./config.js";
 import { ComponentRegistry, FieldSchema } from "./dialog.js";
 import { PolicyResolver } from "./policy.js";
 import { NodeEditor, nodeChanges } from "./node-edit.js";
-import { Builder } from "./build.js";
+import { Sites, scope, pagePath, relativePath } from "./sites.js";
+import { Visual, shot, widths, captureId } from "./visual.js";
+import { getDeep } from "./plan.js";
+import { Builder, rows } from "./build.js";
 import { FigmaClient, parseFigmaUrl, simplify } from "./figma.js";
 import { extractLegacyPage } from "./legacy.js";
 import { mapPage } from "./migrate.js";
@@ -132,6 +135,158 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       return editor.edit(args);
     })
   );
+
+  const visual = new Visual(target, join(cfg.taskDir, "captures"));
+  const sites = new Sites(target, policies, registry, builder, cfg.taskDir, visual);
+  const section = { page: pagePath, section: relativePath };
+  const writeOptions = { task: taskArg, dryRun: dryRunArg };
+
+  server.registerTool("aem_discover_site", {
+    description: "Inspect an approved siteRoot and representative page. Get same-site page candidates, template, policies, authored patterns and DAM folders.",
+    inputSchema: { ...scope, limit: z.number().int().min(1).max(100).default(20) },
+  }, wrap((args: Parameters<Sites["discover"]>[0]) => sites.discover(args)));
+
+  server.registerTool("aem_learn_patterns", {
+    description: "Index approved references under siteRoot using the page template. Defaults to the page itself. Optionally pair authored section paths with rendered CSS selectors and widths to remember screenshots and computed styles.",
+    inputSchema: { ...scope, references: z.array(pagePath).max(20).default([]),
+      samples: z.array(z.object({ ...section, selector: z.string().min(1), width: shot.width })).max(10).default([]) },
+  }, wrap((args: Parameters<Sites["learn"]>[0]) => sites.learn(args)));
+
+  server.registerTool("aem_find_similar", {
+    description: "Find learned sections by keywords from a mockup, component names, child types, headings and styles within this site's template and policy profile. Supply reference capture ID to rank visual samples by pixel difference.",
+    inputSchema: { ...scope, query: z.string().default(""), reference: captureId.optional(), limit: z.number().int().min(1).max(20).default(5) },
+  }, wrap((args: Parameters<Sites["find"]>[0]) => sites.find(args)));
+
+  server.registerTool("aem_clone_section", {
+    description: "Rebuild a same-site reference section (relative to jcr:content) under target page/parent. Overrides apply to root dialog fields. Review the dry-run tree, links and assets before applying. Copies dialog fields and component children only.",
+    inputSchema: { ...scope, ...writeOptions, reference: pagePath, section: relativePath, parent: relativePath,
+      fields: z.record(z.string(), z.unknown()).default({}) },
+  }, wrap((args: Parameters<Sites["clone"]>[0]) => sites.clone(args)));
+
+  server.registerTool("aem_render", {
+    description: "Capture a page or CSS section at viewport widths in Chrome. Returns PNGs, capture IDs and computed layout metrics. Choose a unique selector.",
+    inputSchema: { page: pagePath, selector: shot.selector, widths },
+  }, async ({ page, selector, widths }) => {
+    try {
+      return await visual.browser(page, async tab => {
+        const images = [];
+        const reports = [];
+        for (const width of widths) {
+          const { data, ...report } = await visual.capture(tab, selector, width);
+          reports.push(report);
+          images.push({ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") });
+        }
+        return { content: [{ type: "text" as const, text: JSON.stringify(reports) }, ...images] };
+      });
+    } catch (error) { return fail(error); }
+  });
+
+  server.registerTool("aem_compare_visual", {
+    description: "Compare two same-scale PNG capture IDs from figma_preview or aem_render. Lower error is better. Size differences count as mismatches.",
+    inputSchema: { reference: captureId, actual: captureId },
+  }, wrap(async ({ reference, actual }: { reference: string; actual: string }) => visual.compare(reference, actual)));
+
+  server.registerTool("aem_inspect_styles", {
+    description: "Resolve current style IDs for an authored section relative to jcr:content. Supply its CSS selector to measure actual computed styles.",
+    inputSchema: { ...section, selector: z.string().optional(), width: shot.width },
+  }, wrap(async ({ page, section, selector, width }: { page: string; section: string; selector?: string; width: number }) => {
+    const detail = await sites.describe(page, section);
+    if (!selector) return detail;
+    const { metrics } = await visual.browser(page, tab => visual.capture(tab, selector, width));
+    return { ...detail, metrics };
+  }));
+
+  server.registerTool("aem_snapshot", {
+    description: "Save a local before-image of an existing authored component. Supply its snapshotId with the subsequent update receipt to verify the rollback baseline.",
+    inputSchema: { ...section, task: taskArg },
+  }, wrap(async ({ page, section, task }: { page: string; section: string; task: string }) => {
+    const path = page + "/jcr:content/" + section;
+    const snapshot = trimJcr(await target.getJson(path, "infinity"));
+    const receipt = builder.newReceipt("snapshot", task, page);
+    receipt.nodes.push({ path, snapshot, intended: {}, status: "unknown" });
+    receipt.readback.ok = true;
+    return { snapshotId: receipt.id, file: builder.saveReceipt(receipt), path };
+  }));
+
+  server.registerTool("aem_rollback", {
+    description: "Undo a build or verified component update by receipt. Optionally check a single component snapshot. Changed values are skipped. Preview first.",
+    inputSchema: { ...writeOptions, receiptId: z.string(), snapshotId: z.string().optional() },
+  }, wrap(async (args: { task: string; dryRun: boolean; receiptId: string; snapshotId?: string }) => {
+    const receipt = builder.loadReceipt(args.task, args.receiptId);
+    if (receipt.target !== target.cfg.url) throw new Error("Receipt belongs to a different instance.");
+    if (receipt.kind === "build") return builder.remove(args.task, receipt.id, args.dryRun);
+    if (receipt.kind !== "update" || !receipt.readback.ok || !receipt.updates) throw new Error("Need a verified update or build receipt.");
+    const snapshot = args.snapshotId ? builder.loadReceipt(args.task, args.snapshotId) : undefined;
+    const changes = receipt.updates.map(entry => {
+      const set: Record<string, { expected: unknown; value: unknown }> = {};
+      let styles;
+      if (snapshot && (snapshot.kind !== "snapshot" || snapshot.target !== receipt.target || snapshot.nodes[0].path !== entry.path)) {
+        throw new Error("Snapshot belongs to another component.");
+      }
+      for (const [key, expected] of Object.entries(entry.after)) {
+        const value = entry.before[key] ?? null;
+        if (snapshot) {
+          const raw = getDeep(snapshot.nodes[0].snapshot, key);
+          const original = key === "cq:styleIds" ? [raw ?? []].flat() : raw && typeof raw === "object" && !Array.isArray(raw) ? rows(raw) : raw ?? null;
+          if (JSON.stringify(original) !== JSON.stringify(value)) throw new Error("Snapshot differs from the pre-update value.");
+        }
+        if (key === "cq:styleIds") styles = { expected: expected as string[], value: value as string[] };
+        else set[key] = { expected, value };
+      }
+      return { path: entry.path, set, styles };
+    });
+    return builder.update(receipt.page, changes, args);
+  }));
+
+  server.registerTool("aem_auto_correct", {
+    description: "Trial complete policy style combinations on one unique wrapper in Chrome against a reference capture. Use a stable selector. Preview first, then supply the selected IDs as approvedStyles to apply the best improvement. Rechecks the saved result.",
+    inputSchema: { ...shot, ...section, ...writeOptions, selector: z.string().min(1), reference: captureId,
+      candidates: z.array(z.array(z.string())).min(1).max(12), approvedStyles: z.array(z.string()).optional() },
+  }, wrap(async (args: { page: string; section: string; selector: string; reference: string; candidates: string[][]; width: number;
+    dryRun: boolean; task: string; approvedStyles?: string[] }) => {
+    policies.clear();
+    const { groups, ids } = await sites.describe(args.page, args.section);
+    const options = groups.flatMap(g => g.styles);
+    const classes = (selected: string[]) => selected.flatMap(id => {
+      const option = options.find(s => s.id === id);
+      if (!option) throw new Error("Unresolved policy style " + id);
+      return option.classes.split(/\s+/).filter(Boolean);
+    });
+    const current = classes(ids);
+    const measure = async (tab: import("puppeteer-core").Page) => {
+      const { captureId } = await visual.capture(tab, args.selector, args.width);
+      return { captureId, ...visual.compare(args.reference, captureId) };
+    };
+    const trial = await visual.browser(args.page, async tab => {
+      const baseline = await measure(tab);
+      const original = await tab.$eval(args.selector, el => el.getAttribute("class") ?? "");
+      let best = { ...baseline, ids };
+      for (const requested of args.candidates) {
+        const candidate = policies.resolveStyles(groups, requested);
+        if (candidate.errors.length) throw new Error(candidate.errors.join(", "));
+        await tab.$eval(args.selector, (el, original, remove, add) => {
+          el.setAttribute("class", original);
+          if (!remove.every(c => el.classList.contains(c))) throw new Error("Selector does not match current style classes.");
+          el.classList.remove(...remove);
+          el.classList.add(...add);
+        }, original, current, classes(candidate.ids));
+        const result = await measure(tab);
+        if (result.error < best.error) best = { ...result, ids: candidate.ids };
+      }
+      return { baseline, best };
+    });
+    if (trial.best.error >= trial.baseline.error) return { ...trial, action: "no improvement" };
+    if (!args.dryRun && JSON.stringify(args.approvedStyles) !== JSON.stringify(trial.best.ids)) throw new Error("Preview and approve the winning IDs first.");
+    const path = args.page + "/jcr:content/" + args.section;
+    const update = await builder.update(args.page, [{ path, styles: { expected: ids, value: trial.best.ids } }], args);
+    if (args.dryRun || update.results[0]?.readback !== "ok") return { ...trial, update };
+    try {
+      const actual = await visual.browser(args.page, measure);
+      return { ...trial, update, actual, improved: actual.error < trial.baseline.error };
+    } catch (error) {
+      return { ...trial, update, verificationError: String(error) };
+    }
+  }));
 
   // ------------------------------------------------------------------ discovery
 
@@ -672,7 +827,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         const { data } = await figma.download(images[id]);
         if (data.length > 4_000_000) throw new Error("Preview exceeds 4 MB. Choose a smaller section or lower scale.");
         if (!Buffer.from(data.subarray(0, 8)).equals(Buffer.from("89504e470d0a1a0a", "hex"))) throw new Error("Figma returned an invalid PNG.");
-        return { content: [{ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") }] };
+        return { content: [{ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") }, { type: "text" as const, text: JSON.stringify({ captureId: visual.save(data), scale }) }] };
       } catch (error) {
         return fail(error);
       }

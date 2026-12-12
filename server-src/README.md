@@ -44,6 +44,10 @@ Differences from `aem.js` worth knowing:
 
 There is no transaction across components in an update, and a small window remains between the last re-read and the POST.
 
+## Site profiles and visual checks in 0.3.0
+
+See [the setup and example](../INSTALL.md#site-profiles-and-visual-checks). Run the full browser integration suite with `AEM_CHROME_PATH=/usr/bin/chromium npm test` or set the equivalent path for your platform. Without this variable the browser test skips.
+
 ## Working from a reference in 0.2.5
 
 - Use `figma_preview` with a Figma frame URL and `FIGMA_TOKEN` to see the rendered PNG alongside the structure from `figma_get_design`. For large designs, use a section’s `nodeId` or a lower `scale`.
@@ -132,7 +136,7 @@ This folder is the server's source. The plugin runs a single bundled file, built
 
 ```sh
 npm install
-npm test                 # 42 tests
+npm test                 # 45 tests with AEM_CHROME_PATH
 npm run bundle           # writes ../plugins/aem-page-builder/server/aem-server.mjs
 AEM_MCP_SERVER=../plugins/aem-page-builder/server/aem-server.mjs npm test   # same tests against the bundle
 ```
@@ -144,7 +148,7 @@ Commit the bundle and raise `version` in `plugins/aem-page-builder/.claude-plugi
 ```sh
 npm install
 npm run build
-npm test                              # 42 tests: MCP client → server → mock AEM with real dialogs and policies
+npm test                              # 45 tests with AEM_CHROME_PATH: MCP client → server → mock AEM with real dialogs and policies
 node test/probes.mjs dist/index.js    # the 15 review probes against this build
 ```
 

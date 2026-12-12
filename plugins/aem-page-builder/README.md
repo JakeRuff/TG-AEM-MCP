@@ -4,7 +4,7 @@ A Claude Code plugin that lets Claude build AEM 6.5 pages from Figma designs, or
 
 It adds:
 
-- **The `aem` MCP server** (bundled, needs Node.js 18+), talking to one AEM author instance.
+- **The `aem` MCP server** (bundled, needs Node.js 20.18.1+), talking to one AEM author instance.
 - **Skills:** `/aem-page-builder:build-from-figma`, `/aem-page-builder:migrate-page`, `/aem-page-builder:check-setup`, and `aem-pages`, which Claude loads by itself for any AEM page work.
 
 Every write is a dry run unless Claude is told otherwise, and nothing outside the writable paths you set can be changed. Rendered checks (render-check, `AEM.compare`, live snapshots) stay in the TGAEM-Styles browser scripts.
