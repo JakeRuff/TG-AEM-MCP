@@ -20,6 +20,8 @@ type Pattern = { samples?: { width: number; captureId: string; selector: string;
 const hash = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 
 export class Sites {
+  private clonePreviews = new Map<string, number>();
+
   constructor(private client: AemClient, private policies: PolicyResolver, private registry: ComponentRegistry,
     private builder: Builder, private directory: string, private visual: Visual) {}
 
@@ -107,8 +109,9 @@ export class Sites {
     for (const sample of args.samples) {
       const pattern = learned.find(p => p.page === sample.page && p.section === sample.section);
       if (!pattern) throw new Error("Sample must identify a component in the reference pages.");
-      const { captureId, metrics } = await this.visual.browser(sample.page, tab =>
-        this.visual.capture(tab, sample.selector, sample.width));
+      const { data, metrics } = await this.visual.browser(sample.page, async open =>
+        this.visual.capture(await open(sample.width), sample.selector));
+      const captureId = this.visual.save(data);
       pattern.samples ??= [];
       pattern.samples.push({ width: sample.width, selector: sample.selector, captureId, metrics: metrics.slice(0, 5) });
     }
@@ -140,10 +143,11 @@ export class Sites {
   }
 
   async clone(args: Scope & { reference: string; section: string; parent: string; fields: Record<string, unknown>; task: string; dryRun: boolean }) {
-    const { ctx } = await this.profile(args);
+    const { ctx, profileId } = await this.profile(args);
     if (args.reference !== args.siteRoot && !args.reference.startsWith(args.siteRoot + "/")) throw new Error("Reference outside siteRoot");
     const ref = await this.policies.pageContext(args.reference);
     if (ctx.template !== ref.template) throw new Error("Choose a reference using the target template.");
+    const omissions: string[] = [];
     const convert = async (node: any, rel: string): Promise<PlanComponent> => {
       const type = node?.["sling:resourceType"];
       if (!type) throw new Error("Reference section must be an authored component.");
@@ -158,12 +162,28 @@ export class Sites {
       const styles = this.policies.labelsFor(this.policies.styleGroups(pol?.node), [node["cq:styleIds"] ?? []].flat());
       const children: PlanComponent[] = [];
       for (const [k, v] of Object.entries<any>(node)) {
-        if (v?.["sling:resourceType"]) children.push(await convert(v, rel + "/" + k));
+        if (["jcr:primaryType", "sling:resourceType", "cq:styleIds", "textIsRich"].includes(k)) continue;
+        if (Object.keys(fields).some(prop => prop === k || prop.startsWith(k + "/"))) continue;
+        if (v?.["sling:resourceType"] && k !== "cq:responsive") {
+          children.push(await convert(v, rel + "/" + k));
+        } else {
+          omissions.push(rel + "/" + k);
+        }
       }
       return { type, fields, styles, children };
     };
-    const component = await convert(getDeep(ref.content, args.section), args.section);
+    const source = getDeep(ref.content, args.section);
+    const component = await convert(source, args.section);
     component.fields = { ...component.fields, ...args.fields };
-    return this.builder.build({ page: args.page, parent: args.parent, components: [component], template: ctx.template }, args);
+    const plan = { page: args.page, parent: args.parent, components: [component], template: ctx.template };
+    const key = hash([args.task, args.reference, args.section, profileId, source, plan, getDeep(ctx.content, args.parent)]);
+    for (const [id, expiry] of this.clonePreviews) if (expiry <= Date.now()) this.clonePreviews.delete(id);
+    if (!args.dryRun && !this.clonePreviews.delete(key)) {
+      throw new Error("Missing or stale clone preview. Dry-run again to review the current source and destination.");
+    }
+    const result = await this.builder.build(plan, args);
+    if ("valid" in result && result.valid) this.clonePreviews.set(key, Date.now() + 600_000);
+    if (omissions.length) result.warnings.push("Source properties excluded from the native clone: " + omissions.join(", "));
+    return result;
   }
 }

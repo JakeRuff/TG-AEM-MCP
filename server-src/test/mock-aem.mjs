@@ -262,6 +262,10 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
         return send(req.method === "PUT" ? 200 : 201, {});
       }
       const form = new URLSearchParams(raw.toString());
+      if (faults.concurrentChild && form.has("./" + faults.concurrentChild + "/jcr:primaryType")) {
+        get(path)[faults.concurrentChild] = { "jcr:primaryType": T, "sling:resourceType": "tg/components/title", "jcr:title": "Other author" };
+        return send(409, "Another author created the node", "text/plain");
+      }
       // A request that carries this marker fails as a whole, like a JCR constraint violation would.
       if (raw.includes("__FAIL__")) return send(500, "<div id=Status>500</div><div id=Message>javax.jcr.nodetype.ConstraintViolationException</div>", "text/html");
       if (path === "/bin/wcmcommand") {

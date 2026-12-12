@@ -1,3 +1,4 @@
+import { Correction, correction } from "./correction.js";
 import { load } from "cheerio";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -158,7 +159,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   }, wrap((args: Parameters<Sites["find"]>[0]) => sites.find(args)));
 
   server.registerTool("aem_clone_section", {
-    description: "Rebuild a same-site reference section (relative to jcr:content) under target page/parent. Overrides apply to root dialog fields. Review the dry-run tree, links and assets before applying. Copies dialog fields and component children only.",
+    description: "Rebuild a same-site reference section (relative to jcr:content) under target page/parent. Overrides apply to root dialog fields. Review the dry-run tree, omissions, links and assets. Apply the same request within ten minutes. Copies dialog fields and component children only.",
     inputSchema: { ...scope, ...writeOptions, reference: pagePath, section: relativePath, parent: relativePath,
       fields: z.record(z.string(), z.unknown()).default({}) },
   }, wrap((args: Parameters<Sites["clone"]>[0]) => sites.clone(args)));
@@ -168,12 +169,14 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     inputSchema: { page: pagePath, selector: shot.selector, widths },
   }, async ({ page, selector, widths }) => {
     try {
-      return await visual.browser(page, async tab => {
+      return await visual.browser(page, async open => {
         const images = [];
         const reports = [];
         for (const width of widths) {
-          const { data, ...report } = await visual.capture(tab, selector, width);
-          reports.push(report);
+          const tab = await open(width);
+          const { data, ...report } = await visual.capture(tab, selector);
+          await tab.close();
+          reports.push({ ...report, captureId: visual.save(data) });
           images.push({ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") });
         }
         return { content: [{ type: "text" as const, text: JSON.stringify(reports) }, ...images] };
@@ -192,7 +195,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   }, wrap(async ({ page, section, selector, width }: { page: string; section: string; selector?: string; width: number }) => {
     const detail = await sites.describe(page, section);
     if (!selector) return detail;
-    const { metrics } = await visual.browser(page, tab => visual.capture(tab, selector, width));
+    const { metrics } = await visual.browser(page, async open => visual.capture(await open(width), selector));
     return { ...detail, metrics };
   }));
 
@@ -238,55 +241,11 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     return builder.update(receipt.page, changes, args);
   }));
 
+  const corrector = new Correction(visual, sites, policies, builder);
   server.registerTool("aem_auto_correct", {
-    description: "Trial complete policy style combinations on one unique wrapper in Chrome against a reference capture. Use a stable selector. Preview first, then supply the selected IDs as approvedStyles to apply the best improvement. Rechecks the saved result.",
-    inputSchema: { ...shot, ...section, ...writeOptions, selector: z.string().min(1), reference: captureId,
-      candidates: z.array(z.array(z.string())).min(1).max(12), approvedStyles: z.array(z.string()).optional() },
-  }, wrap(async (args: { page: string; section: string; selector: string; reference: string; candidates: string[][]; width: number;
-    dryRun: boolean; task: string; approvedStyles?: string[] }) => {
-    policies.clear();
-    const { groups, ids } = await sites.describe(args.page, args.section);
-    const options = groups.flatMap(g => g.styles);
-    const classes = (selected: string[]) => selected.flatMap(id => {
-      const option = options.find(s => s.id === id);
-      if (!option) throw new Error("Unresolved policy style " + id);
-      return option.classes.split(/\s+/).filter(Boolean);
-    });
-    const current = classes(ids);
-    const measure = async (tab: import("puppeteer-core").Page) => {
-      const { captureId } = await visual.capture(tab, args.selector, args.width);
-      return { captureId, ...visual.compare(args.reference, captureId) };
-    };
-    const trial = await visual.browser(args.page, async tab => {
-      const baseline = await measure(tab);
-      const original = await tab.$eval(args.selector, el => el.getAttribute("class") ?? "");
-      let best = { ...baseline, ids };
-      for (const requested of args.candidates) {
-        const candidate = policies.resolveStyles(groups, requested);
-        if (candidate.errors.length) throw new Error(candidate.errors.join(", "));
-        await tab.$eval(args.selector, (el, original, remove, add) => {
-          el.setAttribute("class", original);
-          if (!remove.every(c => el.classList.contains(c))) throw new Error("Selector does not match current style classes.");
-          el.classList.remove(...remove);
-          el.classList.add(...add);
-        }, original, current, classes(candidate.ids));
-        const result = await measure(tab);
-        if (result.error < best.error) best = { ...result, ids: candidate.ids };
-      }
-      return { baseline, best };
-    });
-    if (trial.best.error >= trial.baseline.error) return { ...trial, action: "no improvement" };
-    if (!args.dryRun && JSON.stringify(args.approvedStyles) !== JSON.stringify(trial.best.ids)) throw new Error("Preview and approve the winning IDs first.");
-    const path = args.page + "/jcr:content/" + args.section;
-    const update = await builder.update(args.page, [{ path, styles: { expected: ids, value: trial.best.ids } }], args);
-    if (args.dryRun || update.results[0]?.readback !== "ok") return { ...trial, update };
-    try {
-      const actual = await visual.browser(args.page, measure);
-      return { ...trial, update, actual, improved: actual.error < trial.baseline.error };
-    } catch (error) {
-      return { ...trial, update, verificationError: String(error) };
-    }
-  }));
+    description: "Trial policy styles on a unique wrapper. Include matching otherViews for responsive layouts. Preview first. Apply the same request within ten minutes with approvedStyles set to best.ids. Rechecks each saved view.",
+    inputSchema: { ...correction.shape, ...writeOptions },
+  }, wrap((args: Parameters<Correction["run"]>[0]) => corrector.run(args)));
 
   // ------------------------------------------------------------------ discovery
 
@@ -312,6 +271,8 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         source: await check(source),
         figma: cfg.figmaToken ? "REST token set" : "no FIGMA_TOKEN (use the browser Figma workflow)",
         certificates: tlsStatus,
+        browser: visual.executablePath() ?? "Set AEM_CHROME_PATH or use an available external browser for visual checks.",
+        recipesAvailable: Boolean(cfg.recipesDir),
         writableRoots: cfg.allowedRoots.length ? cfg.allowedRoots : "NONE — standard authoring disabled until AEM_ALLOWED_ROOTS is set",
         uploads: cfg.allowUploads,
         publish: cfg.allowPublish,
@@ -331,7 +292,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       description:
         "Discover a page's capabilities before planning: its template, every layout container with the components its policy allows, each component's deployed dialog fields, and the style options that apply in each container (the same component can have different styles in different containers). Lists are shared by reference: a container names an allowedSet and, per component, a stylePolicy. Field notation: name:widget, '!' required, '!?' required only in some dialog states, [options], '~' options may be narrowed by the policy, {multifield subfields}.",
       inputSchema: {
-        page: z.string().describe("e.g. /content/travelguard/us/en/sample"),
+        page: z.string().describe("e.g. /content/example/us/en/sample"),
         includeFields: z.boolean().default(true),
         includeStyles: z.boolean().default(true),
         refresh: z.boolean().default(false).describe("Forget cached dialogs, components and policies first (after a deployment)"),
@@ -422,16 +383,17 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         page: z.string().optional().describe("Page whose template policies to read"),
         container: z.string().optional().describe("Container relative to jcr:content, e.g. 'root/container'. Without it, every mapping in the template is listed."),
         includeExample: z.boolean().default(true),
-        exampleRoot: z.string().regex(/^\/content(?:\/[^/]+)*$/).default("/content"),
+        exampleRoot: z.string().regex(/^\/content(?:\/[^/]+)*$/).optional().describe("Defaults to the supplied page, or /content without a page."),
         exampleLimit: z.number().int().min(1).max(5).default(1),
       },
     },
-    wrap(async ({ resourceType, page, container, includeExample, exampleRoot, exampleLimit }: { resourceType: string; page?: string; container?: string; includeExample: boolean; exampleRoot: string; exampleLimit: number }) => {
+    wrap(async ({ resourceType, page, container, includeExample, exampleRoot, exampleLimit }: { resourceType: string; page?: string; container?: string; includeExample: boolean; exampleRoot?: string; exampleLimit: number }) => {
       const info = await registry.component(resourceType);
       if (!info) throw new AemError(`Component not deployed: ${resourceType}`);
       const out: any = { ...info, fields: await registry.fields(resourceType) };
       if (page) {
         const ctx = await policies.pageContext(page);
+        exampleRoot ??= ctx.page;
         const describe = async (rel: string) => {
           const pol = await policies.policyFor(ctx, `${rel}/__new__`, info.resourceType);
           if (!pol) return { container: rel, policy: null };
@@ -443,6 +405,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         else out.policies = await Promise.all((await policies.mappingsFor(ctx, info.resourceType)).map((m) => describe(m.container)));
       }
       if (includeExample) {
+        exampleRoot ??= "/content";
         try {
           const q = await target.queryBuilder({
             path: exampleRoot, property: "sling:resourceType", "property.value": info.resourceType, "p.limit": String(exampleLimit),
@@ -473,7 +436,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "List page templates",
       description: "List editable templates under a /conf root (with status). Use a template path in aem_create_page.",
-      inputSchema: { confRoot: z.string().describe("e.g. /conf/travelguard") },
+      inputSchema: { confRoot: z.string().describe("e.g. /conf/example") },
     },
     wrap(async ({ confRoot }: { confRoot: string }) => {
       const tpl = await target.getJson(`${confRoot}/settings/wcm/templates`, 3);
@@ -533,7 +496,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       title: "Find existing DAM assets",
       description: "Search DAM folders for existing assets (path, format, dimensions). Prefer existing brand assets over uploads.",
       inputSchema: {
-        roots: z.array(z.string()).min(1).describe("e.g. ['/content/dam/travelguard']"),
+        roots: z.array(z.string()).min(1).describe("e.g. ['/content/dam/example']"),
         text: z.string().optional().describe("Full-text / file-name search"),
         mimePrefix: z.string().optional().describe("e.g. 'image/'"),
         limit: z.number().int().min(1).max(200).default(40),
@@ -586,10 +549,10 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "Component and brand recipes",
       description: "Read the team's authoring recipes (AEM_RECIPES_DIR). Without names, lists them with the index. Recipes are knowledge aids; live inventory and policies decide what is supported.",
-      inputSchema: { names: z.array(z.string()).optional().describe("Relative file names, e.g. ['components.md', 'brands/travelguard.md']") },
+      inputSchema: { names: z.array(z.string()).optional().describe("Relative file names, e.g. ['components.md', 'brands/example.md']") },
     },
     wrap(async ({ names }: { names?: string[] }) => {
-      if (!cfg.recipesDir) throw new Error("AEM_RECIPES_DIR is not set.");
+      if (!cfg.recipesDir) return { recipes: [], guidance: "Use aem_inventory and approved same-site references. Local recipes are optional." };
       const dir = cfg.recipesDir;
       const all: string[] = [];
       const walk = (d: string) => {

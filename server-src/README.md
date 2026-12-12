@@ -15,7 +15,7 @@ It runs as a standalone server over HTTP to AEM author, so agents can use it wit
 
 It only uses APIs that exist on classic 6.5 service packs: Sling GET/POST (`@TypeHint`, `@Delete`, `:order`), WCMCommand `createPage`, QueryBuilder, the Granite CSRF token, the Assets HTTP API, `/bin/replicate.json` and `/mnt/override` dialog merging.
 
-## Status (0.2.1)
+## Verification
 
 - **Tested against real content, not against a live instance.** The tests run the server against Adobe's real Core Component dialogs and the real WKND templates, policies and pages (`test/fixtures`), served by a mock AEM that follows Sling's limit on deep JSON reads. No AEM 6.5 instance was available, so the items under [Check on your instance first](#check-on-your-instance-first) are still open.
 - 0.2.1 fixes 15 defects found by reviewing 0.2 that way. `node test/probes.mjs <dist/index.js>` reproduces each of them against any build.
@@ -32,7 +32,7 @@ It only uses APIs that exist on classic 6.5 service packs: Sling GET/POST (`@Typ
 | Receipt-based recovery | `aem_remove` | `AEM.remove()` |
 | Legacy map with forms and XFs one level deep | `aem_map_page` | `LEGACY.map()` |
 | Figma structure | `figma_get_design` (REST) | `figma.js` (also bound variables) |
-| Style probes, span classes against served CSS, render-check, `AEM.compare`, live-snapshot/diff, screenshots | — | **use the browser** |
+| Rendering and visual comparison | `aem_render`, `aem_inspect_styles`, `aem_compare_visual`, `aem_auto_correct` | render-check, `AEM.compare`, live-snapshot/diff |
 | Policy edits | `aem_get_node`, `aem_edit_node` under `AEM_NODE_ROOTS` | `policy.js` with explicit authorization |
 
 Differences from `aem.js` worth knowing:
@@ -51,7 +51,7 @@ See [the setup and example](../INSTALL.md#site-profiles-and-visual-checks). Run 
 ## Working from a reference in 0.2.5
 
 - Use `figma_preview` with a Figma frame URL and `FIGMA_TOKEN` to see the rendered PNG alongside the structure from `figma_get_design`. For large designs, use a section’s `nodeId` or a lower `scale`.
-- Give `aem_get_component` an `exampleRoot` such as `/content/site/en/reference` and `exampleLimit` from 1 to 5. The default returns one example from /content. Multiple examples include the original `example` and an `examples` array.
+- Give `aem_get_component` an `exampleRoot` such as `/content/site/en/reference` and `exampleLimit` from 1 to 5. The default returns one example from the supplied page. Without a page or explicit root the search starts at /content. Multiple examples include the original `example` and an `examples` array.
 - Use `aem_rendered_section` with a page path, CSS selector and zero-based index to compare the markup of a working section and your target. It returns server HTML with scripts, styles, templates and input values removed. Use browser tools for computed styles, screenshots and client-side interactions.
 
 ## Large responses in 0.2.4
@@ -136,7 +136,7 @@ This folder is the server's source. The plugin runs a single bundled file, built
 
 ```sh
 npm install
-npm test                 # 45 tests with AEM_CHROME_PATH
+npm test                 # 48 tests with AEM_CHROME_PATH
 npm run bundle           # writes ../plugins/aem-page-builder/server/aem-server.mjs
 AEM_MCP_SERVER=../plugins/aem-page-builder/server/aem-server.mjs npm test   # same tests against the bundle
 ```
@@ -148,7 +148,7 @@ Commit the bundle and raise `version` in `plugins/aem-page-builder/.claude-plugi
 ```sh
 npm install
 npm run build
-npm test                              # 45 tests with AEM_CHROME_PATH: MCP client → server → mock AEM with real dialogs and policies
+npm test                              # 48 tests with AEM_CHROME_PATH: MCP client → server → mock AEM with real dialogs and policies
 node test/probes.mjs dist/index.js    # the 15 review probes against this build
 ```
 

@@ -306,6 +306,38 @@ test("Figma nested layouts carry parent-relative geometry, sizing and alignment"
   assert.equal(image.imageScaleMode, "FIT");
 });
 
+test("a rejected build never claims a competing author's node for rollback", async () => {
+  const task = "competing";
+  aem.faults.concurrentChild = "contested";
+  try {
+    const result = await call("aem_build", { page: PAGE, task, dryRun: false, parent: "root/container",
+      components: [{ type: "title", name: "contested", title: "New" }] });
+    assert.equal(result.written, false);
+    assert.deepEqual(result.created, []);
+    const undo = await call("aem_rollback", { task, receiptId: result.receipt.id, dryRun: false });
+    assert.equal(undo.results[0].action, "skip");
+    assert.equal(aem.get(C + "/contested")["jcr:title"], "Other author");
+  } finally {
+    delete aem.faults.concurrentChild;
+  }
+});
+
+test("rollback preserves a section whose children were reordered by an author", async () => {
+  const task = "reordered";
+  const result = await call("aem_build", { page: PAGE, task, dryRun: false, parent: "root/container",
+    components: [{ type: "container", name: "ordered", children: [
+      { type: "title", name: "first", title: "One" }, { type: "title", name: "second", title: "Two" },
+    ] }] });
+  assert.ok(result.readback?.ok, JSON.stringify(result));
+  const parent = aem.get(C + "/ordered");
+  const first = parent.first;
+  delete parent.first;
+  parent.first = first;
+  const undo = await call("aem_rollback", { task, receiptId: result.receipt.id, dryRun: false });
+  assert.equal(undo.results[0].action, "keep");
+  assert.ok(aem.get(C + "/ordered"));
+});
+
 test("policy edits require an exact single-use preview and refresh cached inventory", async () => {
   const path = "/conf/tg/settings/wcm/policies/tg/components/container/policy_main";
   const args = { path, task: "policy", set: { components: ["/apps/tg/components/title"] } };
@@ -365,6 +397,8 @@ test("component examples use the requested page and retain single-example compat
   for (const example of details.examples) assert.ok(example.path.startsWith(C + "/"));
   const empty = await call("aem_get_component", { ...args, exampleRoot: "/content/other" });
   assert.deepEqual(empty.examples, []);
+  const scoped = await call("aem_get_component", { resourceType: args.resourceType, page: "/content/other", exampleLimit: 2 });
+  assert.deepEqual(scoped.examples, []);
   assert.ok(empty.fields.length);
 });
 
@@ -404,6 +438,23 @@ test("profiles isolate roots and invalidate learned matches after policy changes
   assert.equal(clone.tree[0].tree["jcr:title"], "Adapted");
 });
 
+test("cloning warns on unsupported layout and refuses stale or repeated writes", async () => {
+  const section = "root/container/kicker";
+  const source = aem.get(C + "/kicker");
+  source["cq:responsive"] = { mobile: { width: 12 } };
+  const args = { siteRoot: "/content/tg", page: PAGE, reference: PAGE, section, parent: "root/container", task: "clone" };
+  const preview = await call("aem_clone_section", args);
+  assert.match(preview.warnings.join(), /cq:responsive/);
+  delete source["cq:responsive"];
+  const write = { ...args, dryRun: false };
+  assert.match((await call("aem_clone_section", write)).error, /stale/);
+  const fresh = await call("aem_clone_section", args);
+  const applied = await call("aem_clone_section", write);
+  assert.equal(applied.readback?.ok, true, JSON.stringify(applied));
+  assert.deepEqual(applied.created, fresh.wouldCreate);
+  assert.match((await call("aem_clone_section", write)).error, /preview/);
+});
+
 test("snapshot and rollback check the baseline and skip subsequent edits", async () => {
   const task = "restore";
   const section = "root/container/kicker";
@@ -425,13 +476,15 @@ test("Chromium measures responsive sections and trials policy classes before app
   const selector = "#hero";
   Object.defineProperty(page, "testHtml", { configurable: true, get() {
     const active = aem.get(C + "/kicker")["cq:styleIds"]?.includes("1001");
-    return `<style>body{margin:0}div{height:60px;background:blue}.cmp-title--display,#reference{background:red}</style><div id="reference"></div><div id="hero" class="${active ? "cmp-title--display" : ""}"></div>`;
+    return `<style>body{margin:0}div{height:60px;background:blue}.cmp-title--display,#reference{background:red}
+      .mobile #reference{background:blue}</style><script>if(innerWidth < 500) document.documentElement.className="mobile"</script><div id="reference"></div><div id="hero" class="${active ? "cmp-title--display" : ""}"></div>`;
   } });
   try {
-    const rendered = await client.callTool({ name: "aem_render", arguments: { page: PAGE, selector: "#reference", widths: [800,390] } });
+    const rendered = await client.callTool({ name: "aem_render", arguments: { page: PAGE, selector: "#reference", widths: [800,390,600] } });
     assert.equal(rendered.content[1]?.type, "image", rendered.content[0].text);
     const reports = JSON.parse(rendered.content[0].text);
     assert.equal(reports[1].metrics[0].width, 390);
+    assert.equal(reports[1].metrics[0].background, "rgb(0, 0, 255)");
     const reference = reports[0].captureId;
     const scope = { page: PAGE, siteRoot: "/content/tg" };
     const learned = await call("aem_learn_patterns", { ...scope, samples: [{ page: PAGE, section, selector, width: 800 }] });
@@ -440,12 +493,21 @@ test("Chromium measures responsive sections and trials policy classes before app
     assert.equal(visualMatch.matches[0].section, section);
     assert.ok(visualMatch.matches[0].visualError > 0);
     const args = { page: PAGE, section, selector, width: 800, reference, candidates: [["Size / Display"]] };
+    const unreviewed = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: ["1001"] });
+    assert.match(unreviewed.error, /preview/);
+    const guarded = await call("aem_auto_correct", { ...args, otherViews: [{ width: 390, reference: reports[1].captureId }] });
+    assert.equal(guarded.action, "no improvement", JSON.stringify(guarded));
+    assert.equal(guarded.views[1].baseline.error, 0);
+    args.otherViews = [{ width: 600, reference: reports[2].captureId }];
     const preview = await call("aem_auto_correct", args);
     assert.equal(preview.best?.error, 0, JSON.stringify(preview));
     assert.ok(preview.baseline.error > 0);
     assert.equal(aem.get(C + "/kicker")["cq:styleIds"], undefined);
     const applied = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
     assert.equal(applied.improved, true, JSON.stringify(applied));
+    assert.deepEqual(applied.actualViews.map(v => v.error), [0, 0]);
+    const replay = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
+    assert.match(replay.error, /preview/);
     const detail = await call("aem_inspect_styles", { page: PAGE, section, selector, width: 800 });
     assert.equal(detail.metrics[0].background, "rgb(255, 0, 0)");
     assert.equal((await call("aem_compare_visual", { reference, actual: applied.actual.captureId })).error, 0);

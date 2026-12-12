@@ -27,46 +27,67 @@ export class Visual {
     return PNG.sync.read(data);
   }
 
-  async browser<T>(page: string, run: (tab: Page) => Promise<T>) {
-    const executablePath = [process.env.AEM_CHROME_PATH, "/usr/bin/chromium", "/usr/bin/google-chrome",
+  executablePath() {
+    return [process.env.AEM_CHROME_PATH, "/usr/bin/chromium", "/usr/bin/google-chrome",
       "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "C:/Program Files/Google/Chrome/Application/chrome.exe"]
       .find(p => p && existsSync(p));
+  }
+
+  async browser<T>(page: string, run: (open: (width: number) => Promise<Page>) => Promise<T>) {
+    const executablePath = this.executablePath();
     if (!executablePath) throw new Error("Set AEM_CHROME_PATH to Chrome or Chromium.");
     const browser = await puppeteer.launch({ executablePath, headless: true });
     try {
-      const tab = await browser.newPage();
-      const url = this.client.url(page + ".html", "wcmmode=disabled");
-      const origin = new URL(url).origin;
-      await tab.setBypassServiceWorker(true);
-      await tab.setRequestInterception(true);
-      tab.on("request", request => {
-        const target = new URL(request.url());
-        const same = target.origin === origin;
-        const blocked = (!same && request.redirectChain().length > 0) || request.method() !== "GET" || (!same && request.isNavigationRequest());
-        const action = blocked ? request.abort() : request.continue(same ? {
-          headers: { ...request.headers(), ...this.client.authHeaders() },
-        } : {});
-        void action.catch(() => undefined);
+      return await run(async width => {
+        const tab = await browser.newPage();
+        await tab.setCacheEnabled(false);
+        const url = this.client.url(page + ".html", "wcmmode=disabled");
+        const origin = new URL(url).origin;
+        await tab.setBypassServiceWorker(true);
+        await tab.setRequestInterception(true);
+        tab.on("request", request => {
+          const target = new URL(request.url());
+          const same = target.origin === origin;
+          const blocked = (!same && request.redirectChain().length > 0) || request.method() !== "GET" || (!same && request.isNavigationRequest());
+          const action = blocked ? request.abort() : request.continue(same ? {
+            headers: { ...request.headers(), ...this.client.authHeaders() },
+          } : {});
+          void action.catch(() => undefined);
+        });
+        await tab.setViewport({ width, height: 900 });
+        const response = await tab.goto(url, { waitUntil: "load" });
+        if (!response?.ok() || response.url() !== url) throw new Error("Author preview failed or redirected. Check the session.");
+        await tab.addStyleTag({ content: "*, *::before, *::after { transition: none !important; animation-play-state: paused !important; scroll-behavior: auto !important; }" });
+        return tab;
       });
-      await tab.setViewport({ width: 1440, height: 900 });
-      const response = await tab.goto(url, { waitUntil: "load" });
-      if (!response?.ok() || response.url() !== url) throw new Error("Author preview failed or redirected. Check the session.");
-      return await run(tab);
     } finally {
       await browser.close();
     }
   }
 
-  async capture(tab: Page, selector: string, width: number) {
-    await tab.setViewport({ width, height: 900 });
+  async capture(tab: Page, selector: string) {
+    const width = tab.viewport()!.width;
     const el = await tab.waitForSelector(selector, { visible: true, timeout: 5000 });
     if (!el) throw new Error("Section missing");
     if ((await tab.$$(selector)).length !== 1) throw new Error("Choose a unique selector.");
     await el.scrollIntoView();
     const metrics = await el.evaluate(async (root) => {
-      await document.fonts.ready;
-      await Promise.all(Array.from(root.querySelectorAll("img")).filter(img => img.loading !== "lazy" || img.complete)
-        .map(img => img.decode().catch(() => undefined)));
+      const images = Array.from(root.querySelectorAll("img"));
+      if (root instanceof HTMLImageElement) images.unshift(root);
+      const visible = images.filter(img => img.getClientRects().length && (img.currentSrc || img.src || img.srcset));
+      for (const img of visible) img.loading = "eager";
+      const ready = Promise.all([document.fonts.ready, ...visible.map(img => img.decode().catch(() => {
+        throw new Error("A visible image failed to decode. Check asset access before comparing.");
+      }))]);
+      let timer: number | undefined;
+      try {
+        await Promise.race([ready, new Promise((_, reject) => {
+          timer = window.setTimeout(() => reject(new Error("Timed out waiting for images and fonts.")), 10000);
+        })]);
+      } finally {
+        clearTimeout(timer);
+      }
+      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
       const nodes = [root, ...Array.from(root.querySelectorAll("*")).slice(0, 100)];
       return nodes.map(n => {
         const style = getComputedStyle(n);
@@ -79,12 +100,14 @@ export class Visual {
     });
     if (metrics[0].width * metrics[0].height > 16_000_000) throw new Error("Choose a smaller section.");
     const data = await el.screenshot({ type: "png" });
-    return { captureId: this.save(data), width, metrics, data };
+    return { width, metrics, data };
   }
 
   compare(reference: string, actual: string) {
-    const a = this.read(reference);
-    const b = this.read(actual);
+    return this.difference(this.read(reference), this.read(actual));
+  }
+
+  difference(a: PNG, b: PNG) {
     const width = Math.max(a.width, b.width);
     const height = Math.max(a.height, b.height);
     if (width * height > 16_000_000) throw new Error("Choose comparable section sizes.");

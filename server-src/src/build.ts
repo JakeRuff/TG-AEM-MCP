@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
+import { renameSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { AemClient, AemError } from "./aem.js";
@@ -15,6 +15,7 @@ export interface Receipt {
   target: string;
   page: string;
   parentPath?: string;
+  contentAccepted?: boolean;
   nodes: { path: string; intended: any; snapshot?: any; status: "created" | "missing" | "unknown" }[];
   updates?: { path: string; before: Record<string, unknown>; after: Record<string, unknown>; error?: string }[];
   readback: { ok: boolean; mismatches: string[] };
@@ -61,7 +62,9 @@ export function sameValue(a: unknown, b: unknown): boolean {
 /** Deep equality ignoring authoring metadata. */
 export function sameTree(a: any, b: any): string[] {
   const diffs: string[] = [];
+  const childNames = (node: any) => Object.keys(node).filter(k => isNode(node[k]));
   const walk = (x: any, y: any, p: string) => {
+    if (JSON.stringify(childNames(x)) !== JSON.stringify(childNames(y))) diffs.push(`${p}: child names or order changed`);
     const keys = new Set([...Object.keys(x ?? {}), ...Object.keys(y ?? {})].filter((k) => !META.test(k)));
     for (const k of keys) {
       const xv = x?.[k];
@@ -130,7 +133,9 @@ export class Builder {
     const dir = join(this.taskDir, safe(r.task), "receipts");
     mkdirSync(dir, { recursive: true });
     const file = join(dir, `${r.id}.json`);
-    writeFileSync(file, JSON.stringify(r, null, 2));
+    const temporary = file + "." + randomUUID() + ".tmp";
+    writeFileSync(temporary, JSON.stringify(r, null, 2), { mode: 0o600 });
+    renameSync(temporary, file);
     return file;
   }
 
@@ -217,11 +222,15 @@ export class Builder {
     receipt.parentPath = c.parentPath;
     receipt.nodes = c.nodes.map((n) => ({ path: `${c.parentPath}/${n.name}`, intended: n.tree, status: "unknown" as const }));
 
+    receipt.error = "Build pending or interrupted. Inspect the page before retrying.";
+    this.saveReceipt(receipt);
     try {
       // One request for the whole plan: all components are stored, or none.
       const pairs: [string, string][] = [];
       for (const n of c.nodes) flattenTree(`./${n.name}`, n.tree, pairs);
       await this.aem.postParams(c.parentPath, pairs);
+      receipt.contentAccepted = true;
+      delete receipt.error;
       // Placement is a separate step; content is already complete if it fails.
       if (plan.position && plan.position !== "last") {
         let prev: string | undefined;
@@ -239,7 +248,7 @@ export class Builder {
       try {
         const actual = await this.aem.getJson(node.path, "infinity");
         node.snapshot = trimJcr(actual);
-        node.status = "created";
+        node.status = receipt.contentAccepted ? "created" : "unknown";
         compareTree(node.intended, actual, node.path, receipt.readback.mismatches);
       } catch (e: any) {
         node.status = e.status === 404 ? "missing" : "unknown";
@@ -287,8 +296,8 @@ export class Builder {
     if (r.target !== this.aem.cfg.url) throw new AemError(`This receipt was written against ${r.target}; the server is connected to ${this.aem.cfg.url}.`);
     const results: any[] = [];
     for (const n of r.nodes) {
-      if (!n.snapshot) {
-        results.push({ path: n.path, action: "skip", reason: "not created by this build" });
+      if (!n.snapshot || n.status !== "created" || (r.error && !r.contentAccepted)) {
+        results.push({ path: n.path, action: "skip", reason: "creation by this build could not be verified" });
         continue;
       }
       this.aem.assertWritable(n.path);
@@ -426,6 +435,13 @@ export class Builder {
           results.push({ path: ch.path, action: "skipped", reason: "component changed during the update" });
           continue;
         }
+        // Persist the before-image before each POST, even in a multi-component update.
+        this.saveReceipt({
+          ...receipt,
+          updates: [...receipt.updates, entry],
+          readback: { ok: false, mismatches: [...receipt.readback.mismatches] },
+          error: "Update pending or interrupted. Inspect the component before retrying.",
+        });
         wrote = true;
         await this.aem.postParams(ch.path, pairs);
 
