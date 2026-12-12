@@ -1,5 +1,6 @@
 import { readFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 
 export interface AemInstanceConfig {
@@ -20,9 +21,9 @@ export interface Config {
   allowUploads: boolean;
   allowPublish: boolean;
   figmaToken?: string;
-  /** Where receipts and task evidence are written (mirror of agents/.tmp/<task>/). */
+  /** Where receipts and task evidence are written. */
   taskDir: string;
-  /** Optional directory of markdown recipes (e.g. agents/aem/recipes) exposed to agents. */
+  /** Optional directory of markdown recipes exposed to agents. */
   recipesDir?: string;
   limits: { buildComponents: number; updateChanges: number };
 }
@@ -32,14 +33,6 @@ function env(name: string, fallback?: string): string | undefined {
   // An unfilled plugin option can arrive empty or as its literal "${user_config.x}" placeholder.
   if (v === undefined || v === "" || /^\$\{[^}]*\}$/.test(v)) return fallback;
   return v;
-}
-
-/** A folder inside the project Claude Code was started in, when it exists (plugin defaults). */
-function projectDir(rel: string): string | undefined {
-  const root = process.env.CLAUDE_PROJECT_DIR;
-  if (!root) return undefined;
-  const p = join(root, rel);
-  return existsSync(p) ? p : undefined;
 }
 
 function bool(name: string, fallback: boolean): boolean {
@@ -60,8 +53,9 @@ function instance(prefix: string, url: string): AemInstanceConfig {
 
 export function loadConfig(): Config {
   const sourceUrl = env("AEM_SOURCE_URL");
-  const recipesDir = env("AEM_RECIPES_DIR") ?? projectDir("agents/aem/recipes");
-  if (recipesDir && !existsSync(recipesDir)) throw new Error(`AEM_RECIPES_DIR not found: ${recipesDir}`);
+  const bundled = fileURLToPath(new URL("../recipes/", import.meta.url));
+  const recipesDir = env("AEM_RECIPES_DIR") ?? (existsSync(bundled) ? bundled :
+    fileURLToPath(new URL("../../plugins/aem-page-builder/recipes/", import.meta.url)));
   return {
     target: instance("AEM", env("AEM_URL", "http://localhost:4502")!),
     source: sourceUrl ? instance("AEM_SOURCE", sourceUrl) : undefined,
@@ -73,14 +67,8 @@ export function loadConfig(): Config {
     allowUploads: bool("AEM_ALLOW_UPLOADS", false),
     allowPublish: bool("AEM_ALLOW_PUBLISH", false),
     figmaToken: env("FIGMA_TOKEN"),
-    // Desktop clients start servers in "/", where a relative folder cannot be created.
-    // Plugin default: the project's agents/.tmp when it has one, else the plugin's data folder.
-    taskDir: resolve(
-      env("AEM_TASK_DIR") ??
-        projectDir("agents/.tmp") ??
-        (process.env.CLAUDE_PLUGIN_DATA ? join(process.env.CLAUDE_PLUGIN_DATA, "tasks") : process.cwd() === "/" ? join(homedir(), ".aem-mcp", "tasks") : ".aem-mcp/tasks")
-    ),
-    recipesDir: recipesDir ? resolve(recipesDir) : undefined,
+    taskDir: resolve(env("AEM_TASK_DIR") ?? join(env("CLAUDE_PLUGIN_DATA") ?? join(homedir(), ".aem-mcp"), "tasks")),
+    recipesDir: resolve(recipesDir),
     limits: { buildComponents: 300, updateChanges: 100 },
   };
 }

@@ -11,6 +11,43 @@ export const shot = { selector: z.string().min(1).default("body"), width: width.
 export const widths = z.array(width).min(1).max(5).default([1440, 768, 390]);
 export const captureId = z.string().uuid();
 
+// Only local layout and paint properties. No markup, arbitrary scripts or stylesheet injection.
+const property = z.enum([
+  "color", "background-color", "font-size", "font-weight", "line-height", "letter-spacing",
+  "text-align", "border-radius", "border-color", "border-width", "border-style", "box-shadow",
+  "padding", "margin", "gap", "row-gap", "column-gap", "width", "height", "max-width", "min-height",
+  "display", "flex-direction", "flex-wrap", "align-items", "justify-content", "grid-template-columns",
+  "object-fit", "object-position", "order"
+]);
+export const previewChanges = z.array(z.strictObject({
+  selector: z.string().min(1).max(500),
+  styles: z.partialRecord(property, z.string().min(1).max(160).regex(/^[\w\s.,%#()+-]+$/)
+    .refine(value => !/url\s*\(/i.test(value), "External resources are disabled")).optional(),
+  text: z.string().max(1000).optional(),
+}).refine(change => change.text !== undefined || Object.keys(change.styles ?? {}).length > 0,
+  "Provide styles or text")).min(1).max(30);
+
+export async function applyPreview(tab: Page, changes: z.infer<typeof previewChanges>) {
+  await tab.evaluate(async edits => {
+    for (const edit of edits) {
+      const matches = document.querySelectorAll(edit.selector);
+      const el = matches[0];
+      if (matches.length !== 1 || !(el instanceof HTMLElement) || !document.body.contains(el))
+        throw new Error("Choose one body element for " + edit.selector);
+      if (edit.text !== undefined) {
+        if (el.childElementCount || !el.matches("h1,h2,h3,h4,h5,h6,p,span,small,strong,em,a,button,label,li,div"))
+          throw new Error("Choose a plain text leaf for " + edit.selector);
+        el.textContent = edit.text;
+      }
+      for (const [key, value] of Object.entries(edit.styles ?? {})) {
+        if (!CSS.supports(key, value)) throw new Error("Invalid CSS for " + key);
+        el.style.setProperty(key, value, "important");
+      }
+    }
+    await document.fonts.ready;
+  }, changes);
+}
+
 const CAPTURE_MAX_AGE_MS = 7 * 24 * 3600_000;
 const PRUNE_INTERVAL_MS = 3600_000;
 

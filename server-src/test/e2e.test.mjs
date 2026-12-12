@@ -85,6 +85,9 @@ test("inventory resolves containers, groups, dialog fields and styles", async ()
   const allowed = inv.allowedSets[main.allowedSet];
   assert.ok(allowed.includes("tg/components/title"));
   assert.ok(allowed.includes("tg/components/linklist"));
+  const mappings = await call("aem_policy_groups", { page: PAGE, component: "tg/components/title" });
+  const groups = mappings.containers.find(row => row.container === "root/container").groups;
+  assert.equal(groups[0].styles[0].classes, "cmp-title--display");
   const title = inv.components["tg/components/title"];
   assert.ok(title.fields.includes("type:select[h1|h2|h3]"));
   assert.equal(inv.stylePolicies[main.stylePolicy["tg/components/title"]].styles[0].group, "Size");
@@ -541,6 +544,27 @@ test("transient reads retry once after a 503 and failed writes are not repeated"
   assert.equal((await call("aem_build_pages", apply)).pages[0].action, "inspect");
   assert.equal((await call("aem_build_pages", apply)).pages[0].action, "blocked");
   assert.equal(aem.log.slice(start).filter(r => r.method === "POST" && r.path === C).length, 1);
+});
+
+test("preview edits stay in isolated captures", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  Object.defineProperty(page, "testHtml", { configurable: true, value: '<style>div{background:red;height:60px}</style><div id="reference"></div><div></div>' });
+  try {
+    const args = { page: PAGE, selector: "#reference", widths: [800,390], summaryOnly: true };
+    const preview = [{ selector: "#reference", text: "Test", styles: { "background-color": "green" } }];
+    const start = aem.log.length;
+    const mock = await call("aem_render", { ...args, preview });
+    assert.equal(mock.length, 2, JSON.stringify(mock));
+    assert.ok(mock.every(view => view.previewOnly && view.metrics[0].background === "rgb(0, 128, 0)"));
+    const fresh = await call("aem_render", args);
+    assert.equal(fresh[0].previewOnly, false);
+    assert.equal(fresh[0].metrics[0].background, "rgb(255, 0, 0)");
+    assert.match((await call("aem_render", { ...args, preview: [{ selector: "div", text: "test" }] })).error, /Choose one/);
+    assert.ok((await call("aem_render", { ...args, preview: [{ selector: "#hero", styles: { background: "url(x)" } }] })).error);
+    assert.ok(aem.log.slice(start).every(r => r.method !== "POST"));
+  } finally {
+    delete page.testHtml;
+  }
 });
 
 test("Chromium measures responsive sections and trials policy classes before applying", { skip: !process.env.AEM_CHROME_PATH }, async () => {

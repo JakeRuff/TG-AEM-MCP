@@ -1,8 +1,6 @@
 # aem65-page-builder-mcp
 
-An MCP server that lets agents build **AEM 6.5 (non-LTS) pages** from a Figma design, or migrate an existing page, as native authored content.
-
-It follows the same rules as the TGAEM-Styles `agents/aem` toolkit:
+A standalone MCP server for AEM 6.5 authoring. For teammate installation see [the plugin guide](../INSTALL.md).
 
 1. Discover what the page supports.
 2. Write a plan.
@@ -20,22 +18,9 @@ It only uses APIs that exist on classic 6.5 service packs: Sling GET/POST (`@Typ
 - **Tested against real content, not against a live instance.** The tests run the server against Adobe's real Core Component dialogs and the real WKND templates, policies and pages (`test/fixtures`), served by a mock AEM that follows Sling's limit on deep JSON reads. No AEM 6.5 instance was available, so the items under [Check on your instance first](#check-on-your-instance-first) are still open.
 - 0.2.1 fixes 15 defects found by reviewing 0.2 that way. `node test/probes.mjs <dist/index.js>` reproduces each of them against any build.
 
-## How it fits with the browser toolkit
+## Authoring boundaries
 
-| Concern | This server | Browser tools (unchanged) |
-| --- | --- | --- |
-| Template, containers, allowed components (groups expanded) | `aem_inventory` | `AEM.inventory()` |
-| Dialog fields (merged override → `/apps` → `/libs`, includes, multifields, checkboxes, type hints, conditional fields) | `aem_inventory`, `aem_get_component` | same |
-| Policy styles per container: labels or class strings → `cq:styleIds` | `aem_build`, `aem_update` | same |
-| Build plan → validate → one request → readback → receipt | `aem_build` | `AEM.build()` |
-| Update with expected current values | `aem_update` | `AEM.update()` |
-| Receipt-based recovery | `aem_remove` | `AEM.remove()` |
-| Legacy map with forms and XFs one level deep | `aem_map_page` | `LEGACY.map()` |
-| Figma structure | `figma_get_design` (REST) | `figma.js` (also bound variables) |
-| Rendering and visual comparison | `aem_render`, `aem_inspect_styles`, `aem_compare_visual`, `aem_auto_correct` | render-check, `AEM.compare`, live-snapshot/diff |
-| Policy edits | `aem_get_node`, `aem_edit_node` under `AEM_NODE_ROOTS` | `policy.js` with explicit authorization |
-
-Differences from `aem.js` worth knowing:
+Use `aem_inventory` to discover allowed components, `aem_policy_groups` to compare mapped styles across containers, and `aem_inspect_styles` to inspect a specific instance. Use `aem_render` with optional `preview` edits to try a visual change in isolated Chrome before authoring.
 
 - **`aem_remove`** compares the whole recorded subtree, including multifield rows, and compares again right before each delete.
 - **`aem_update`** writes each component in one request, including replacing a multifield, and keeps its receipt when a later component fails.
@@ -71,7 +56,7 @@ Migration maps preserve full text, rich-text flags and responsive settings. Buil
 - `aem_map_page`: the migration map.
 - `aem_find_assets`: searches the DAM by path, format and dimensions.
 - `aem_query`: read-only QueryBuilder.
-- `aem_recipes`: serves your `agents/aem/recipes` markdown.
+- `aem_recipes`: serves the packaged guides.
 
 **Writes (all `dryRun: true` by default)**
 
@@ -136,7 +121,7 @@ This folder is the server's source. The plugin runs a single bundled file, built
 
 ```sh
 npm install
-npm test                 # 57 tests with AEM_CHROME_PATH
+npm test                 # tests with AEM_CHROME_PATH
 npm run bundle           # writes ../plugins/aem-page-builder/server/aem-server.mjs
 AEM_MCP_SERVER=../plugins/aem-page-builder/server/aem-server.mjs npm test   # same tests against the bundle
 ```
@@ -148,7 +133,7 @@ Commit the bundle and raise `version` in `plugins/aem-page-builder/.claude-plugi
 ```sh
 npm install
 npm run build
-npm test                              # 57 tests with AEM_CHROME_PATH: MCP client → server → mock AEM with real dialogs and policies
+npm test                              # tests with AEM_CHROME_PATH: MCP client → server → mock AEM with real dialogs and policies
 node test/probes.mjs dist/index.js    # the 15 review probes against this build
 ```
 
@@ -164,32 +149,9 @@ node test/probes.mjs dist/index.js    # the 15 review probes against this build
 | `AEM_SOURCE_URL`, `AEM_SOURCE_USER`, `AEM_SOURCE_PASSWORD` / `AEM_SOURCE_COOKIE` | Optional older instance to migrate from. The client for it cannot write. |
 | `AEM_ALLOW_UPLOADS` | `true` to enable DAM uploads (default off) |
 | `AEM_ALLOW_PUBLISH` | `true` to enable replication (default off) |
-| `AEM_TASK_DIR` | Receipts and evidence, e.g. `…/TGAEM-Styles/agents/.tmp` |
-| `AEM_RECIPES_DIR` | e.g. `…/TGAEM-Styles/agents/aem/recipes` |
+| `AEM_TASK_DIR` | Private folder for receipts and evidence, defaults to plugin data/tasks or ~/.aem-mcp/tasks |
+| `AEM_RECIPES_DIR` | Optional explicit override for bundled guides |
 | `FIGMA_TOKEN` | Optional Figma personal access token for the REST tools |
-
-### Claude Code (`.mcp.json` in the TGAEM-Styles repo)
-
-```json
-{
-  "mcpServers": {
-    "aem": {
-      "command": "node",
-      "args": ["/absolute/path/to/aem65-page-builder-mcp/dist/index.js"],
-      "env": {
-        "AEM_URL": "http://localhost:4502",
-        "AEM_USER": "agent-author",
-        "AEM_PASSWORD": "${AEM_AGENT_PASSWORD}",
-        "AEM_ALLOWED_ROOTS": "/content/travelguard,/content/dam/travelguard",
-        "AEM_TASK_DIR": "/path/to/TGAEM-Styles/agents/.tmp",
-        "AEM_RECIPES_DIR": "/path/to/TGAEM-Styles/agents/aem/recipes"
-      }
-    }
-  }
-}
-```
-
-Keep the password in your shell environment, not in the file. The `AEM_ALLOWED_ROOTS` paths above are examples; set them to your real brand roots. The same block works for any MCP client that launches stdio servers.
 
 ## Check on your instance first
 

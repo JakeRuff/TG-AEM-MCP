@@ -1,71 +1,21 @@
-# Install and use the AEM 6.5 Page Builder plugin
+# AEM 6.5 Page Builder
 
-## Once, for the team (whoever owns this repo)
+Install in Claude Code with access to the team marketplace and Node.js 20.18.1 or newer.
 
-1. This repository, `JakeRuff/TG-AEM-MCP`, is the marketplace.
-2. In the TGAEM-Styles repository, commit `.claude/settings.json` with the marketplace, the plugin and the permission rules:
-
-```json
-{
-  "extraKnownMarketplaces": {
-    "tgaem-plugins": {
-      "source": { "source": "github", "repo": "JakeRuff/TG-AEM-MCP" }
-    }
-  },
-  "enabledPlugins": {
-    "aem-page-builder@tgaem-plugins": true
-  },
-  "permissions": {
-    "allow": [
-      "mcp__plugin_aem-page-builder_aem__aem_info",
-      "mcp__plugin_aem-page-builder_aem__aem_inventory",
-      "mcp__plugin_aem-page-builder_aem__aem_get_component",
-      "mcp__plugin_aem-page-builder_aem__aem_list_templates",
-      "mcp__plugin_aem-page-builder_aem__aem_list_pages",
-      "mcp__plugin_aem-page-builder_aem__aem_get_page",
-      "mcp__plugin_aem-page-builder_aem__aem_map_page",
-      "mcp__plugin_aem-page-builder_aem__aem_find_assets",
-      "mcp__plugin_aem-page-builder_aem__aem_recipes",
-      "mcp__plugin_aem-page-builder_aem__aem_receipts",
-      "mcp__plugin_aem-page-builder_aem__aem_check_page",
-      "mcp__plugin_aem-page-builder_aem__aem_save_evidence",
-      "mcp__plugin_aem-page-builder_aem__figma_get_design"
-    ],
-    "ask": [
-      "mcp__plugin_aem-page-builder_aem__aem_build",
-      "mcp__plugin_aem-page-builder_aem__aem_update",
-      "mcp__plugin_aem-page-builder_aem__aem_remove",
-      "mcp__plugin_aem-page-builder_aem__aem_create_page",
-      "mcp__plugin_aem-page-builder_aem__aem_upload_assets",
-      "mcp__plugin_aem-page-builder_aem__figma_export_to_dam",
-      "mcp__plugin_aem-page-builder_aem__aem_publish"
-    ]
-  }
-}
+```text
+/plugin marketplace add JakeRuff/TG-AEM-MCP
+/plugin install aem-page-builder@tgaem-plugins
 ```
 
-Reads then run without prompts and every write asks first. A dry run of a write tool asks too, because permission rules can't see arguments. If your git host is not GitHub, add the marketplace by hand instead (step 2 below, with your repo's clone URL).
+Choose user scope to work across projects. The plugin includes its MCP server, dependencies, workflows and reference guides. No project checkout, project instructions, npm install or other MCP server is required.
 
-## Each developer
+Open the plugin options and enter your author URL and a non-admin account or login-token cookie. Leave writable paths and direct node paths empty for read-only use. Keep uploads and publishing disabled. Start a new conversation and run `/aem-page-builder:check-setup`. Confirm the target and permissions before proceeding.
 
-**Needs:** Node.js 20.18.1 or newer (`node -v`), the Claude Code VS Code extension, and an AEM author account that is not admin.
+Try “Inspect the hero on /content/example/en/home. Show a tighter version at 1440 and 390 pixels without saving.” Replace the example with a page you can read. Chrome or Chromium is needed for visual checks. The Figma token and second author are optional.
 
-1. **Open TGAEM-Styles in VS Code** and start a Claude Code conversation. Claude Code offers the team marketplace and plugin from the repo's settings; accept both.
-2. **No prompt?** Type `/plugins` in the prompt box, add the marketplace `JakeRuff/TG-AEM-MCP` (or its git URL), then install **AEM 6.5 Page Builder**.
-3. **Fill in the settings form** when it opens, or later via `/plugins` → AEM 6.5 Page Builder → **More actions** → **Configure options**:
+For changes, set writable paths narrowly. Direct node paths separately allow property edits on existing nodes, including shared policies. Review the dry run and verify readback and the rendered page. Publishing requires a separate request.
 
-   | Setting | What to enter |
-   | --- | --- |
-   | AEM author URL | Your dev or sandbox author, e.g. `http://localhost:4502` |
-   | AEM user / password | Your author account. The password goes to your system's secure credential store |
-   | Login-token cookie | Only if the author has no basic auth (SSO). Copy `login-token=...` from a signed-in browser; it expires |
-   | Writable paths | Start with one sandbox page and one DAM folder, comma-separated. Empty = read-only |
-   | Allow DAM uploads / publishing | Leave off unless the job needs them |
-   | Old AEM author, Figma token | Optional |
-
-4. **Start a new conversation** (settings are read at start) and run `/aem-page-builder:check-setup`. It should report the author as connected and list your writable paths.
-
-Receipts and evidence go to `agents/.tmp/` and the team recipes are read from `agents/aem/recipes/` in the open project, automatically.
+The server stores evidence and saved work under `CLAUDE_PLUGIN_DATA/tasks` when available, otherwise `~/.aem-mcp/tasks`. Check the actual folder with `aem_info`. Protect it like author content. An explicit `AEM_TASK_DIR` overrides both defaults.
 
 ## Use it
 
@@ -82,7 +32,7 @@ Or run a guided workflow:
 /aem-page-builder:migrate-page /content/travelguard/us/en/old-page /content/travelguard/us/en/sandbox tg-migrate-1210
 ```
 
-Claude always shows the dry run first. Approve the write when the plan looks right; it is stored in one request, read back, and a receipt is saved under `agents/.tmp/<task>/receipts/`.
+Review the dry run before applying. Check readback and the receipt under `<taskDir>/<task>/receipts/`.
 
 ## If something is wrong
 
@@ -153,3 +103,9 @@ Profiles live under `AEM_TASK_DIR/profiles`, keyed by instance, authentication i
 Use `aem_build_pages` with a task and an array of up to 20 `plans`, each targeting a different existing page and a parent relative to jcr:content. Review each saved plan and any policy proposals. Shared policy changes require separate approval. Apply with just the returned `jobId` and `dryRun: false`. The job persists under `AEM_TASK_DIR/jobs`. Reuse that ID after a restart, omitting dryRun to inspect progress. Keep the same private task directory and AEM instance.
 
 Each page has its own receipt. Earlier writes stay in place on failure. The server retries transient reads up to twice. An interrupted or uncertain write, changed snapshot or changed sibling order stops the job. Check the receipt and current page before planning any remaining work. Use individual receipts for rollback.
+
+## Preview and integration boundaries
+
+Use `aem_recipes` with `names: ["preview"]` for an example of temporary text and CSS edits. The browser closes after capture. Preview edits never become authored CSS automatically.
+
+The plugin launches isolated Chrome for captures. It does not attach to a personal browser, execute project scripts or build a brand stylesheet.

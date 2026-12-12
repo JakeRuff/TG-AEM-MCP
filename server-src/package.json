@@ -1,13 +1,13 @@
 {
   "name": "aem65-page-builder-mcp",
-  "version": "0.6.0-rc.3",
-  "description": "MCP server for building and migrating AEM 6.5 (non-LTS) pages from Figma or legacy pages",
+  "version": "0.7.0-rc.1",
+  "description": "Inspect, preview, author and verify native AEM 6.5 content using live components, policies and scoped changes.",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
     "test:live": "node test/live.mjs",
     "start": "node dist/index.js",
-    "test": "npm run build && node --test test/e2e.test.mjs test/regression.test.mjs",
+    "test": "npm run build && node --test test/e2e.test.mjs test/regression.test.mjs test/toolkit.test.mjs test/installed.test.mjs",
     "bundle": "esbuild src/index.ts --bundle --platform=node --format=esm --target=node20 --outfile=../plugins/aem-page-builder/server/aem-server.mjs --legal-comments=eof --minify --keep-names --banner:js=\"import { createRequire as __cr } from 'module'; const require = __cr(import.meta.url);\""
   },
   "author": "",

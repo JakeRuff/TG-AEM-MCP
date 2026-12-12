@@ -292,7 +292,7 @@ export class Builder {
       receipt: { task, id: receipt.id, file },
       editorUrl: `${this.aem.cfg.url}/editor.html${c.page}.html`,
       next: receipt.readback.ok
-        ? "Verify visually in the browser (render-check, AEM.compare) at the agreed viewports."
+        ? "Verify with fresh aem_render captures at the agreed widths, without preview edits."
         : "Inspect the receipt and current page before retrying. Content may already exist.",
     };
   }

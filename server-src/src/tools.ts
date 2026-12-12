@@ -3,7 +3,7 @@ import { Correction, correction } from "./correction.js";
 import { load } from "cheerio";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { AemClient, AemError } from "./aem.js";
@@ -12,13 +12,14 @@ import { ComponentRegistry, FieldSchema } from "./dialog.js";
 import { PolicyResolver } from "./policy.js";
 import { NodeEditor, nodeChanges } from "./node-edit.js";
 import { Sites, scope, pagePath, relativePath } from "./sites.js";
-import { Visual, shot, widths, captureId } from "./visual.js";
+import { applyPreview, previewChanges, Visual, shot, widths, captureId } from "./visual.js";
 import { getDeep } from "./plan.js";
 import { Builder, rows } from "./build.js";
 import { FigmaClient, parseFigmaUrl, simplify } from "./figma.js";
 import { extractLegacyPage } from "./legacy.js";
 import { mapPage } from "./migrate.js";
 import { nodeName, resourceTypes, trimJcr } from "./jcr.js";
+import { policyGroups, policyQuery } from "./toolkit.js";
 
 const MAX_CHARS = 90_000;
 
@@ -100,6 +101,11 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       }
     };
   }
+
+  server.registerTool("aem_policy_groups", {
+    description: "Read all template mappings for a resource type, grouped by container. Includes policy paths, style IDs, labels and CSS classes. For a specific authored node use aem_inspect_styles.",
+    inputSchema: policyQuery,
+  }, wrap(({ page, component }: { page: string; component: string }) => policyGroups(policies, page, component)));
 
   server.registerTool(
     "aem_read_result",
@@ -183,18 +189,19 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   }, wrap((args: Parameters<Sites["clone"]>[0]) => sites.clone(args)));
 
   server.registerTool("aem_render", {
-    description: "Capture a page or CSS section at viewport widths in Chrome. Returns PNGs, capture IDs and computed layout metrics. Choose a unique selector.",
-    inputSchema: { page: pagePath, selector: shot.selector, widths, summaryOnly: z.boolean().default(false).describe("Return only capture IDs and wrapper metrics without PNG payloads.") },
-  }, async ({ page, selector, widths, summaryOnly }) => {
+    description: "Capture a page or CSS section at viewport widths in Chrome. Returns PNGs, capture IDs and computed layout metrics. Choose a unique selector. Optional preview edits apply only to this capture in isolated Chrome. Use unique selectors, plain leaf text and CSS properties in kebab-case.",
+    inputSchema: { page: pagePath, selector: shot.selector, widths, preview: previewChanges.optional(), summaryOnly: z.boolean().default(false).describe("Return only capture IDs and wrapper metrics without PNG payloads.") },
+  }, async ({ page, selector, widths, summaryOnly, preview }) => {
     try {
       return await visual.browser(page, async open => {
         const images = [];
         const reports = [];
         for (const width of widths) {
           const tab = await open(width);
+          if (preview) await applyPreview(tab, preview);
           const { data, ...report } = await visual.capture(tab, selector);
           await tab.close();
-          reports.push({ ...report, metrics: summaryOnly ? report.metrics.slice(0, 1) : report.metrics, captureId: visual.save(data) });
+          reports.push({ ...report, previewOnly: Boolean(preview), metrics: summaryOnly ? report.metrics.slice(0, 1) : report.metrics, captureId: visual.save(data) });
           if (summaryOnly) continue;
           images.push({ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") });
         }
@@ -288,10 +295,10 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       return {
         target: await check(target),
         source: await check(source),
-        figma: cfg.figmaToken ? "REST token set" : "no FIGMA_TOKEN (use the browser Figma workflow)",
+        figma: cfg.figmaToken ? "REST token set" : "optional token absent",
         certificates: tlsStatus,
         browser: visual.executablePath() ?? "Set AEM_CHROME_PATH or use an available external browser for visual checks.",
-        recipesAvailable: Boolean(cfg.recipesDir),
+        recipesAvailable: !!cfg.recipesDir && existsSync(cfg.recipesDir),
         writableRoots: cfg.allowedRoots.length ? cfg.allowedRoots : "NONE — standard authoring disabled until AEM_ALLOWED_ROOTS is set",
         uploads: cfg.allowUploads,
         publish: cfg.allowPublish,
@@ -566,19 +573,19 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   server.registerTool(
     "aem_recipes",
     {
-      title: "Component and brand recipes",
-      description: "Read the team's authoring recipes (AEM_RECIPES_DIR). Without names, lists them with the index. Recipes are knowledge aids; live inventory and policies decide what is supported.",
-      inputSchema: { names: z.array(z.string()).optional().describe("Relative file names, e.g. ['components.md', 'brands/example.md']") },
+      title: "AEM workflow guides",
+      description: "Read bundled AEM workflows. Without names, lists them with the index. Recipes are knowledge aids; live inventory and policies decide what is supported.",
+      inputSchema: { names: z.array(z.string()).optional().describe("Relative file names, e.g. ['discovery.md', 'preview.md']") },
     },
     wrap(async ({ names }: { names?: string[] }) => {
-      if (!cfg.recipesDir) return { recipes: [], guidance: "Use aem_inventory and approved same-site references. Local recipes are optional." };
+      if (!cfg.recipesDir || !existsSync(cfg.recipesDir)) return { recipes: [], guidance: "Use aem_inventory and approved same-site references. Local recipes are optional." };
       const dir = cfg.recipesDir;
       const all: string[] = [];
       const walk = (d: string) => {
-        for (const f of readdirSync(d)) {
-          const p = join(d, f);
-          if (statSync(p).isDirectory()) walk(p);
-          else if (f.endsWith(".md")) all.push(relative(dir, p));
+        for (const entry of readdirSync(d, { withFileTypes: true })) {
+          const p = join(d, entry.name);
+          if (entry.isDirectory()) walk(p);
+          else if (entry.isFile() && entry.name.endsWith(".md")) all.push(relative(dir, p).replaceAll("\\", "/"));
         }
       };
       walk(dir);
@@ -716,7 +723,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     "aem_save_evidence",
     {
       title: "Save task evidence",
-      description: "Save JSON or text evidence (render-check output, AEM.compare results, live snapshots, notes) into the task directory next to receipts.",
+      description: "Save JSON or text evidence (measurements, capture IDs, notes) into the task directory next to receipts.",
       inputSchema: { task: taskArg, name: z.string().describe("File name, e.g. render-check-desktop.json"), data: z.any() },
     },
     wrap(async ({ task, name, data }: { task: string; name: string; data: unknown }) => ({ savedTo: builder.saveEvidence(task, name, data) }))
@@ -828,7 +835,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "Read a Figma frame (REST)",
       description:
-        "Read a Figma node through the REST API as a compact tree: instances with variant props, text and typography, parent-relative x/y offsets, sizing, auto-layout alignment, gaps/padding, fills, strokes, radii, sizes. Without node-id lists pages and top-level frames. Headless complement to the browser figma.js workflow (which also resolves bound variables).",
+        "Read a Figma node through the REST API as a compact tree: instances with variant props, text and typography, parent-relative x/y offsets, sizing, auto-layout alignment, gaps/padding, fills, strokes, radii, sizes. Without node-id lists pages and top-level frames.",
       inputSchema: { url: z.string(), nodeId: z.string().optional(), maxDepth: z.number().int().min(1).max(20).default(10), task: taskArg.optional() },
     },
     wrap(async ({ url, nodeId, maxDepth, task }: { url: string; nodeId?: string; maxDepth: number; task?: string }) => {
@@ -889,7 +896,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     "legacy_fetch_page",
     {
       title: "Read an old page by URL",
-      description: "Fetch a page by URL and return meta data plus an ordered outline (headings, rich text, images, links, lists, tables, embeds). For an old AEM page, aem_map_page is more exact; for rendered typography and boxes use the browser live-snapshot tool.",
+      description: "Fetch a page by URL and return meta data plus an ordered outline (headings, rich text, images, links, lists, tables, embeds). For an old AEM page, aem_map_page is more exact.",
       inputSchema: { url: z.string().url(), selector: z.string().optional(), cookie: z.string().optional(), task: taskArg.optional() },
     },
     wrap(async ({ url, selector, cookie, task }: { url: string; selector?: string; cookie?: string; task?: string }) => {
