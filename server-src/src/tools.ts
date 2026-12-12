@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -6,6 +7,7 @@ import { AemClient, AemError } from "./aem.js";
 import type { Config } from "./config.js";
 import { ComponentRegistry, FieldSchema } from "./dialog.js";
 import { PolicyResolver } from "./policy.js";
+import { NodeEditor, nodeChanges } from "./node-edit.js";
 import { Builder } from "./build.js";
 import { FigmaClient, parseFigmaUrl, simplify } from "./figma.js";
 import { extractLegacyPage } from "./legacy.js";
@@ -14,25 +16,10 @@ import { nodeName, resourceTypes, trimJcr } from "./jcr.js";
 
 const MAX_CHARS = 90_000;
 
-function ok(data: unknown) {
-  let text = typeof data === "string" ? data : JSON.stringify(data, null, 1);
-  if (text.length > MAX_CHARS) text = text.slice(0, MAX_CHARS) + `\n…[truncated ${text.length - MAX_CHARS} chars — narrow the request]`;
-  return { content: [{ type: "text" as const, text }] };
-}
 function fail(e: unknown) {
   const msg = e instanceof AemError ? `${e.message}${e.body ? `\n${e.body}` : ""}` : e instanceof Error ? e.message : String(e);
   return { content: [{ type: "text" as const, text: `ERROR: ${msg}` }], isError: true };
 }
-function wrap<A>(fn: (args: A) => Promise<unknown>) {
-  return async (args: A) => {
-    try {
-      return ok(await fn(args));
-    } catch (e) {
-      return fail(e);
-    }
-  };
-}
-
 const instanceArg = z.enum(["target", "source"]).default("target").describe("'target' = the AEM 6.5 author you build in; 'source' = an older AEM to migrate from (read-only, AEM_SOURCE_URL)");
 const dryRunArg = z.boolean().default(true).describe("Default true: validate and report only. Pass false to write, after the dry run is clean and the change is in the user's scope.");
 const taskArg = z.string().default("default").describe("Task id; receipts and evidence are stored under <AEM_TASK_DIR>/<task>/");
@@ -62,6 +49,10 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   const registry = new ComponentRegistry(target);
   const policies = new PolicyResolver(target);
   const builder = new Builder(target, registry, policies, cfg.taskDir, cfg.limits);
+  const editor = new NodeEditor(new AemClient(cfg.target, { allowedRoots: cfg.nodeRoots }), builder, () => {
+    registry.clear();
+    policies.clear();
+  });
   const figma = new FigmaClient(cfg.figmaToken);
   const pick = (i: "target" | "source") => {
     if (i === "source") {
@@ -70,6 +61,76 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     }
     return target;
   };
+
+  // Keep large results local to this server so fetching the rest never repeats a write.
+  const results = new Map<string, string>();
+  const chunkSize = 32_000;
+  function chunk(resultId: string, offset: number) {
+    const text = results.get(resultId);
+    if (!text) throw new Error("Result expired. For writes inspect the page and receipts before retrying.");
+    if (offset >= text.length) throw new Error("Offset is beyond the end of this result.");
+    const end = offset + chunkSize;
+    return {
+      resultId, offset, totalChars: text.length, chunk: text.slice(offset, end),
+      nextOffset: end < text.length ? end : null,
+      instructions: "Call aem_read_result with resultId and nextOffset as offset until null. Concatenate chunks in order.",
+    };
+  }
+
+  function wrap<A>(fn: (args: A) => Promise<unknown>, allowChunking = true) {
+    return async (args: A) => {
+      try {
+        const data = await fn(args);
+        let text = typeof data === "string" ? data : JSON.stringify(data, null, 1);
+        if (allowChunking && text.length > MAX_CHARS) {
+          const resultId = randomUUID();
+          if (results.size >= 4) results.delete(results.keys().next().value!);
+          results.set(resultId, text);
+          text = JSON.stringify(chunk(resultId, 0));
+        }
+        return { content: [{ type: "text" as const, text }] };
+      } catch (e) {
+        return fail(e);
+      }
+    };
+  }
+
+  server.registerTool(
+    "aem_read_result",
+    {
+      title: "Continue a large tool result",
+      description: "Read the next chunk of one of the last four large results in this session without repeating the original action.",
+      inputSchema: { resultId: z.string(), offset: z.number().int().nonnegative() },
+    },
+    wrap(async ({ resultId, offset }: { resultId: string; offset: number }) => chunk(resultId, offset), false)
+  );
+
+  server.registerTool(
+    "aem_get_node",
+    {
+      title: "Inspect an existing target node",
+      description: "Read direct properties and child names for an exact JCR path, including policies and DAM metadata.",
+      inputSchema: { path: z.string() },
+    },
+    wrap(async ({ path }: { path: string }) => editor.inspect(path))
+  );
+
+  server.registerTool(
+    "aem_edit_node",
+    {
+      title: "Preview or apply direct property changes",
+      description: "Edit an existing node under AEM_NODE_ROOTS. Use only on the exact path requested. Show the diff and shared impact. Apply the same task, path and set with dryRun:false and the one-use previewId within ten minutes. Use string arrays for multi-value properties. No child edits or deletions.",
+      inputSchema: {
+        path: z.string(), task: taskArg, set: nodeChanges, dryRun: dryRunArg, previewId: z.string().optional(),
+      },
+    },
+    wrap(async (args: Parameters<NodeEditor["edit"]>[0]) => {
+      if (!cfg.nodeRoots.some((root) => args.path === root || args.path.startsWith(root + "/"))) {
+        throw new AemError("Direct edits require a path inside AEM_NODE_ROOTS (Direct node edit paths).");
+      }
+      return editor.edit(args);
+    })
+  );
 
   // ------------------------------------------------------------------ discovery
 
@@ -95,10 +156,11 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
         source: await check(source),
         figma: cfg.figmaToken ? "REST token set" : "no FIGMA_TOKEN (use the browser Figma workflow)",
         certificates: tlsStatus,
-        writableRoots: cfg.allowedRoots.length ? cfg.allowedRoots : "NONE — writes disabled until AEM_ALLOWED_ROOTS is set",
+        writableRoots: cfg.allowedRoots.length ? cfg.allowedRoots : "NONE — standard authoring disabled until AEM_ALLOWED_ROOTS is set",
         uploads: cfg.allowUploads,
         publish: cfg.allowPublish,
-        policyWrites: "not available in this server (use policy.js with explicit authorization)",
+        nodeRoots: cfg.nodeRoots,
+        policyWrites: cfg.nodeRoots.length ? "aem_edit_node within nodeRoots only" : "Set AEM_NODE_ROOTS to enable direct edits",
         taskDir: cfg.taskDir,
         recipes: cfg.recipesDir ?? "none (set AEM_RECIPES_DIR)",
         limits: cfg.limits,
@@ -160,7 +222,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
                 }
                 if (!components[art]) {
                   const e: any = { title: info.title, group: info.group, container: info.isContainer || undefined };
-                  if (["accordion", "tabs", "carousel"].some((n) => info.chain.some((x) => x.startsWith(`core/wcm/components/${n}/`)))) e.panels = "children must be Containers with panelTitle";
+                  if (["accordion", "tabs", "carousel"].some((n) => info.chain.some((x) => x.startsWith(`core/wcm/components/${n}/`)))) e.panels = "check the panel policy for allowed items; use Containers when unmapped and supply panelTitle";
                   if (includeFields) e.fields = (await registry.fields(art)).map(sig);
                   components[art] = e;
                 }
@@ -501,7 +563,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       const p = path.replace(/\.html$/, "");
       const { status, text } = await c.getText(`${p}.html`, "wcmmode=disabled");
       const errors = [...text.matchAll(/(Error (?:during include|while processing)[^<]{0,200}|[a-zA-Z.]+(?:Exception|Error):[^<]{0,200})/g)].map((m) => m[1].trim());
-      return { status, title: text.match(/<title>([\s\S]*?)<\/title>/i)?.[1]?.trim(), bytes: text.length, errors: [...new Set(errors)].slice(0, 20), previewUrl: `${c.cfg.url}${p}.html?wcmmode=disabled` };
+      return { status, ok: status >= 200 && status < 300 && !errors.length, title: text.match(/<title>([\s\S]*?)<\/title>/i)?.[1]?.trim(), bytes: Buffer.byteLength(text), errors: [...new Set(errors)].slice(0, 20), previewUrl: `${c.cfg.url}${p}.html?wcmmode=disabled` };
     })
   );
 
@@ -554,7 +616,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "Read a Figma frame (REST)",
       description:
-        "Read a Figma node through the REST API as a compact tree: instances with variant props, text and typography, auto-layout gaps/padding, fills, strokes, radii, sizes. Without node-id lists pages and top-level frames. Headless complement to the browser figma.js workflow (which also resolves bound variables).",
+        "Read a Figma node through the REST API as a compact tree: instances with variant props, text and typography, parent-relative x/y offsets, sizing, auto-layout alignment, gaps/padding, fills, strokes, radii, sizes. Without node-id lists pages and top-level frames. Headless complement to the browser figma.js workflow (which also resolves bound variables).",
       inputSchema: { url: z.string(), nodeId: z.string().optional(), maxDepth: z.number().int().min(1).max(20).default(10), task: taskArg.optional() },
     },
     wrap(async ({ url, nodeId, maxDepth, task }: { url: string; nodeId?: string; maxDepth: number; task?: string }) => {

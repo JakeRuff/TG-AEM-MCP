@@ -5,7 +5,7 @@ description: Use for any work on AEM 6.5 pages through the aem server - inventor
 
 # Working on AEM 6.5 pages
 
-The `aem` MCP server talks to one AEM author instance. Use it instead of injecting `aem.js` or `legacy.js` into a browser tab for discovery, plans, writes and migration maps. Keep using the browser scripts (render-check, `AEM.compare`, live-snapshot and live-diff, `policy.js`) for anything that needs the rendered page or a policy change.
+The `aem` MCP server talks to one AEM author instance. Use it instead of injecting `aem.js` or `legacy.js` into a browser tab for discovery, plans, writes and migration maps. Keep using the browser scripts (render-check, `AEM.compare`, live-snapshot and live-diff) for rendered checks.
 
 ## Rules
 
@@ -13,7 +13,7 @@ The `aem` MCP server talks to one AEM author instance. Use it instead of injecti
 - Discover first: run `aem_inventory` on the page before planning. It decides which components, fields and styles exist in each container. Recipes help choose; they do not prove support.
 - Every write tool is a dry run unless you pass `dryRun: false`. Show the user the dry-run result (what will be created or changed, errors, warnings) and write only when it is clean and the user agreed.
 - Use one task id per piece of work. Receipts and evidence go to that task's folder.
-- If a needed component or style is missing, stop and report the gap. Do not approximate it with other components and do not edit templates or policies.
+- If a needed component or style is missing, stop and report the gap. For direct edits use the exact path the user authorized. Inspect aem_get_node, preview aem_edit_node, show the diff and shared impact, then apply the agreed previewId once. Check readback and refresh inventory. Never infer permission to edit shared policies from a page build.
 - Readback proves the content was stored, not that it looks right. Visual claims need browser checks at the agreed viewports.
 - Do not delete task evidence until the user accepts the work.
 
@@ -27,6 +27,7 @@ The `aem` MCP server talks to one AEM author instance. Use it instead of injecti
 | Team recipes | `aem_recipes` |
 | Templates, pages, raw content | `aem_list_templates`, `aem_list_pages`, `aem_get_page` |
 | Existing images | `aem_find_assets` |
+| Policy, JCR properties or DAM metadata | `aem_get_node`, `aem_edit_node` |
 | New page | `aem_create_page` |
 | Add components | `aem_build` (plan: page, parent, components) |
 | Change components | `aem_update` (each change states the value it expects) |

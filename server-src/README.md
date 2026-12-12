@@ -33,7 +33,7 @@ It only uses APIs that exist on classic 6.5 service packs: Sling GET/POST (`@Typ
 | Legacy map with forms and XFs one level deep | `aem_map_page` | `LEGACY.map()` |
 | Figma structure | `figma_get_design` (REST) | `figma.js` (also bound variables) |
 | Style probes, span classes against served CSS, render-check, `AEM.compare`, live-snapshot/diff, screenshots | — | **use the browser** |
-| Policy edits | **not available** | `policy.js` with explicit authorization |
+| Policy edits | `aem_get_node`, `aem_edit_node` under `AEM_NODE_ROOTS` | `policy.js` with explicit authorization |
 
 Differences from `aem.js` worth knowing:
 
@@ -43,6 +43,12 @@ Differences from `aem.js` worth knowing:
 - **Receipts** live in `<AEM_TASK_DIR>/<task>/receipts/*.json`. A write is refused before it starts if that folder cannot be written.
 
 There is no transaction across components in an update, and a small window remains between the last re-read and the POST.
+
+## Large responses in 0.2.4
+
+Responses over 90,000 characters return a JSON envelope. Append each `chunk` in order, calling `aem_read_result` with the same `resultId` and the returned `nextOffset` as `offset` until it is null. Parse the combined text once. The server retains the last four large results in memory for the session. If a write result expires, inspect its receipt and the current page before retrying.
+
+Migration maps preserve full text, rich-text flags and responsive settings. Build readback checks the requested placement against all siblings. Check `readback.ok` even when `written` is true.
 
 ## Tools
 
@@ -120,7 +126,7 @@ This folder is the server's source. The plugin runs a single bundled file, built
 
 ```sh
 npm install
-npm test                 # 33 tests
+npm test                 # 39 tests
 npm run bundle           # writes ../plugins/aem-page-builder/server/aem-server.mjs
 AEM_MCP_SERVER=../plugins/aem-page-builder/server/aem-server.mjs npm test   # same tests against the bundle
 ```
@@ -132,7 +138,7 @@ Commit the bundle and raise `version` in `plugins/aem-page-builder/.claude-plugi
 ```sh
 npm install
 npm run build
-npm test                              # 33 tests: MCP client → server → mock AEM with real dialogs and policies
+npm test                              # 39 tests: MCP client → server → mock AEM with real dialogs and policies
 node test/probes.mjs dist/index.js    # the 15 review probes against this build
 ```
 
@@ -143,7 +149,8 @@ node test/probes.mjs dist/index.js    # the 15 review probes against this build
 | `AEM_URL` | Author URL, e.g. `http://localhost:4502` |
 | `AEM_USER` / `AEM_PASSWORD` | Basic auth. Use a dedicated author account whose ACLs are limited to the brand content and DAM paths. Never use admin. |
 | `AEM_COOKIE` | Alternative to basic auth: a `login-token=…` cookie from an authenticated session (expires). |
-| `AEM_ALLOWED_ROOTS` | **Required for any write.** Comma-separated, e.g. `/content/travelguard,/content/dam/travelguard`. Enforced inside the HTTP client for every write. |
+| `AEM_NODE_ROOTS` | Direct property edit scopes, disabled by default. See [direct node edits](../INSTALL.md#direct-node-edits). |
+| `AEM_ALLOWED_ROOTS` | **Required for standard authoring tools.** Comma-separated, e.g. `/content/travelguard,/content/dam/travelguard`. Enforced inside the HTTP client for every write. |
 | `AEM_SOURCE_URL`, `AEM_SOURCE_USER`, `AEM_SOURCE_PASSWORD` / `AEM_SOURCE_COOKIE` | Optional older instance to migrate from. The client for it cannot write. |
 | `AEM_ALLOW_UPLOADS` | `true` to enable DAM uploads (default off) |
 | `AEM_ALLOW_PUBLISH` | `true` to enable replication (default off) |

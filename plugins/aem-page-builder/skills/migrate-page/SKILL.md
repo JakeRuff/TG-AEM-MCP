@@ -4,7 +4,7 @@ description: Migrate an old page (old AEM page or any URL) to native AEM 6.5 con
 argument-hint: <source-path-or-url> <target-page> <task-id>
 arguments: [source, page, task]
 disable-model-invocation: true
-allowed-tools: mcp__plugin_aem-page-builder_aem__aem_info mcp__plugin_aem-page-builder_aem__aem_inventory mcp__plugin_aem-page-builder_aem__aem_get_component mcp__plugin_aem-page-builder_aem__aem_list_templates mcp__plugin_aem-page-builder_aem__aem_list_pages mcp__plugin_aem-page-builder_aem__aem_get_page mcp__plugin_aem-page-builder_aem__aem_map_page mcp__plugin_aem-page-builder_aem__aem_find_assets mcp__plugin_aem-page-builder_aem__aem_recipes mcp__plugin_aem-page-builder_aem__aem_receipts mcp__plugin_aem-page-builder_aem__aem_check_page mcp__plugin_aem-page-builder_aem__aem_save_evidence mcp__plugin_aem-page-builder_aem__figma_get_design mcp__plugin_aem-page-builder_aem__legacy_fetch_page
+allowed-tools: mcp__plugin_aem-page-builder_aem__aem_info mcp__plugin_aem-page-builder_aem__aem_read_result mcp__plugin_aem-page-builder_aem__aem_inventory mcp__plugin_aem-page-builder_aem__aem_get_component mcp__plugin_aem-page-builder_aem__aem_list_templates mcp__plugin_aem-page-builder_aem__aem_list_pages mcp__plugin_aem-page-builder_aem__aem_get_page mcp__plugin_aem-page-builder_aem__aem_map_page mcp__plugin_aem-page-builder_aem__aem_find_assets mcp__plugin_aem-page-builder_aem__aem_recipes mcp__plugin_aem-page-builder_aem__aem_receipts mcp__plugin_aem-page-builder_aem__aem_check_page mcp__plugin_aem-page-builder_aem__aem_save_evidence mcp__plugin_aem-page-builder_aem__figma_get_design mcp__plugin_aem-page-builder_aem__legacy_fetch_page
 ---
 
 Migrate `$source` to `$page` as native AEM content. Task id: `$task`. Follow the aem-pages skill's rules.

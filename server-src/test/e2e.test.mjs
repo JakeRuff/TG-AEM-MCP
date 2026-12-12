@@ -36,6 +36,7 @@ before(async () => {
         AEM_SOURCE_USER: "agent",
         AEM_SOURCE_PASSWORD: "pw",
         AEM_ALLOWED_ROOTS: "/content/tg,/content/dam/tg",
+        AEM_NODE_ROOTS: "/conf/tg/settings/wcm/policies/tg,/content/dam/tg/hero.jpg/jcr:content/metadata,/content/tg/us/en/sample/jcr:content",
         AEM_ALLOW_UPLOADS: "true",
         AEM_TASK_DIR: mkdtempSync(join(tmpdir(), "aem-mcp-")),
       },
@@ -241,4 +242,108 @@ test("legacy_fetch_page outlines a non-AEM page", async () => {
   assert.equal(r.blocks[2].children[0].src, `http://127.0.0.1:${new URL(url).port}/img/a.jpg`);
   assert.equal(r.blocks[3].kind, "list");
   assert.ok(!JSON.stringify(r).includes("menu"));
+});
+
+test("large migration maps retain full rich text and responsive layout across chunks", async () => {
+  const par = aem.get("/content/legacy/old/jcr:content/par");
+  const text = "<p>" + "A long paragraph 🏝️ ".repeat(6000) + "</p>";
+  const responsive = { mobile: { width: "12" }, desktop: { width: "6" } };
+  par.longcopy = { "sling:resourceType": "tg/components/text", text, textIsRich: "true", "cq:responsive": responsive };
+  try {
+    let part = await call("aem_map_page", { path: "/content/legacy/old", instance: "source" });
+    assert.ok(part.nextOffset > 0);
+    let json = part.chunk;
+    while (part.nextOffset !== null) {
+      part = await call("aem_read_result", { resultId: part.resultId, offset: part.nextOffset });
+      assert.equal(part.offset, json.length);
+      json += part.chunk;
+    }
+    const copy = JSON.parse(json).components.find((c) => c.path === "par/longcopy");
+    assert.equal(copy.props.text, text);
+    assert.equal(copy.props.textIsRich, "true");
+    assert.deepEqual(copy.props["cq:responsive"], responsive);
+  } finally {
+    delete par.longcopy;
+  }
+});
+
+test("build reports misplaced single components and retains receipts if order verification fails", async () => {
+  for (const mode of ["ignoreOrder", "failReadback"]) {
+    aem.faults[mode] = true;
+    try {
+      const result = await call("aem_build", {
+        page: PAGE, parent: "root/container", position: "first", task: mode, dryRun: false,
+        components: [{ type: "title", name: mode.toLowerCase(), title: "Position check" }],
+      });
+      assert.equal(result.readback?.ok, false, JSON.stringify(result));
+      assert.match(result.readback.mismatches.join(), mode === "ignoreOrder" ? /expected order/ : /could not verify order/);
+      assert.ok(result.receipt.id);
+      assert.equal((await call("aem_receipts", { task: mode })).length, 1);
+    } finally {
+      delete aem.faults[mode];
+    }
+  }
+});
+
+test("Figma nested layouts carry parent-relative geometry, sizing and alignment", async () => {
+  const { simplify } = await import("../dist/figma.js");
+  const frame = simplify({
+    type: "FRAME", absoluteBoundingBox: { x: -500, y: 100, width: 900, height: 400 },
+    layoutMode: "HORIZONTAL", primaryAxisAlignItems: "SPACE_BETWEEN", counterAxisAlignItems: "CENTER",
+    children: [{
+      type: "FRAME", absoluteBoundingBox: { x: -470, y: 130, width: 200, height: 300 },
+      layoutSizingHorizontal: "FILL",
+      children: [{ type: "RECTANGLE", absoluteBoundingBox: { x: -450, y: 140, width: 160, height: 90 },
+        fills: [{ type: "IMAGE", imageRef: "hero", scaleMode: "FIT" }] }],
+    }],
+  });
+  assert.equal(frame.layout.primaryAlign, "SPACE_BETWEEN");
+  assert.equal(frame.layout.counterAlign, "CENTER");
+  assert.equal(frame.children[0].sizing.horizontal, "FILL");
+  const image = frame.children[0].children[0];
+  assert.deepEqual(image.box, { x: 20, y: 10, w: 160, h: 90 });
+  assert.equal(image.imageScaleMode, "FIT");
+});
+
+test("policy edits require an exact single-use preview and refresh cached inventory", async () => {
+  const path = "/conf/tg/settings/wcm/policies/tg/components/container/policy_main";
+  const args = { path, task: "policy", set: { components: ["/apps/tg/components/title"] } };
+  const current = await call("aem_get_node", { path });
+  assert.deepEqual(current.properties.components, ["group:TG Content"]);
+  const preview = await call("aem_edit_node", args);
+  assert.deepEqual(preview.before.components, current.properties.components);
+  assert.equal(preview.dryRun, true);
+  assert.match(preview.warning, /Shared/);
+  const write = { ...args, previewId: preview.previewId, dryRun: false };
+  for (const override of [{ previewId: undefined }, { task: "other" }, { set: { components: ["different"] } }, { path: path.replace("main", "nested") }]) {
+    assert.match((await call("aem_edit_node", { ...write, ...override })).error, /preview/);
+  }
+  assert.deepEqual(aem.get(path).components, current.properties.components);
+  const applied = await call("aem_edit_node", write);
+  assert.equal(applied.readback?.ok, true, JSON.stringify(applied));
+  assert.ok(applied.receipt.id);
+  assert.match((await call("aem_edit_node", write)).error, /preview/);
+  const inventory = await call("aem_inventory", { page: PAGE });
+  const main = inventory.containers.find((c) => c.rel === "root/container");
+  assert.deepEqual(inventory.allowedSets[main.allowedSet], ["tg/components/title"]);
+});
+
+test("direct edits refuse unsafe fields, changed values and paths outside the configured scope", async () => {
+  const path = "/content/dam/tg/hero.jpg/jcr:content/metadata";
+  const args = { path, set: { "dc:title": "New title" } };
+  for (const field of ["../child", "foo@Delete", ":operation", "jcr:primaryType", "rep:policy", "sling:resourceType"]) {
+    assert.ok((await call("aem_edit_node", { path, set: { [field]: "x" } })).error);
+  }
+  for (const other of [path + "2", path + "/../other", path + "/%2e%2e", "/content/tg/us/en"]) {
+    assert.ok((await call("aem_edit_node", { ...args, path: other })).error);
+  }
+  const preview = await call("aem_edit_node", args);
+  aem.get(path)["dc:title"] = "Another author";
+  const write = await call("aem_edit_node", { ...args, previewId: preview.previewId, dryRun: false });
+  assert.match(write.error, /changed/);
+  assert.equal(aem.get(path)["dc:title"], "Another author");
+  const fresh = await call("aem_edit_node", args);
+  const applied = await call("aem_edit_node", { ...args, previewId: fresh.previewId, dryRun: false });
+  assert.equal(applied.readback.ok, true);
+  assert.equal(aem.get(path)["dc:title"], "New title");
 });

@@ -1,7 +1,7 @@
 {
   "name": "aem-page-builder",
   "displayName": "AEM 6.5 Page Builder",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Build AEM 6.5 pages from Figma or migrate old pages as native authored content: discover what a page supports, dry-run a component plan, write it in one request, read back and keep receipts.",
   "author": { "name": "TGAEM team" },
   "keywords": ["aem", "aem-6.5", "figma", "migration", "mcp"],
@@ -37,6 +37,12 @@
       "type": "string",
       "title": "Writable paths",
       "description": "Comma-separated content and DAM paths the agent may change, e.g. /content/travelguard/us/en/sandbox,/content/dam/travelguard/sandbox. Nothing outside these can be written. Empty = read-only.",
+      "default": ""
+    },
+    "node_roots": {
+      "type": "string",
+      "title": "Direct node edit paths",
+      "description": "Comma-separated JCR paths for direct property edits, including descendants. Choose specific policy, content or DAM metadata paths. Empty disables direct edits.",
       "default": ""
     },
     "allow_uploads": {

@@ -10,6 +10,7 @@
         "AEM_PASSWORD": "${user_config.aem_password}",
         "AEM_COOKIE": "${user_config.aem_cookie}",
         "AEM_ALLOWED_ROOTS": "${user_config.allowed_roots}",
+        "AEM_NODE_ROOTS": "${user_config.node_roots}",
         "AEM_ALLOW_UPLOADS": "${user_config.allow_uploads}",
         "AEM_ALLOW_PUBLISH": "${user_config.allow_publish}",
         "AEM_SOURCE_URL": "${user_config.source_url}",

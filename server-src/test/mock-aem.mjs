@@ -192,6 +192,7 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
     n["jcr:lastModified"] = stamp();
   };
 
+  const faults = {};
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
     const path = decodeURIComponent(url.pathname);
@@ -216,6 +217,10 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
         const n = get(p);
         if (!n) return send(404, "<html><title>404</title></html>", "text/html");
         return send(200, `<html><head><title>${n["jcr:content"]?.["jcr:title"] ?? ""}</title></head><body>${JSON.stringify(n).length}</body></html>`, "text/html");
+      }
+      if (path === faults.failedPath) {
+        delete faults.failedPath;
+        return send(500, "readback failed");
       }
       if (path.endsWith(".json")) {
         const p = path.slice(0, -5);
@@ -295,6 +300,8 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
       if (form.has(":order")) {
         const [pp, name] = parentOf(path);
         const parent = get(pp);
+        if (faults.ignoreOrder) return send(200, {});
+        if (faults.failReadback) faults.failedPath = pp + ".1.json";
         const pos = form.get(":order");
         const props = Object.entries(parent).filter(([, v]) => !isNode(v));
         let kids = Object.entries(parent).filter(([, v]) => isNode(v));
@@ -378,7 +385,7 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address();
-      resolve({ url: `http://127.0.0.1:${port}`, repo, get, log, close: () => server.close() });
+      resolve({ url: `http://127.0.0.1:${port}`, repo, get, log, faults, close: () => server.close() });
     });
   });
 }

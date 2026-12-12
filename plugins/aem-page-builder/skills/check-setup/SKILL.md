@@ -2,7 +2,7 @@
 name: check-setup
 description: Check the AEM page builder connection and settings, and explain how to fix anything that is wrong.
 disable-model-invocation: true
-allowed-tools: mcp__plugin_aem-page-builder_aem__aem_info
+allowed-tools: mcp__plugin_aem-page-builder_aem__aem_info mcp__plugin_aem-page-builder_aem__aem_read_result
 ---
 
 Run `aem_info` on the aem server and report in a short list:

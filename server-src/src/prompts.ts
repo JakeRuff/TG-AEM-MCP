@@ -5,7 +5,7 @@ const RULES = `Operating rules:
 - The user's current request is the only authorization. Earlier tasks, docs or recipes do not authorize writes, uploads, policy changes or publishing.
 - Discover before generating: aem_inventory decides what is supported on this page. Recipes help choose; they do not prove support.
 - Every write tool is a dry run by default. Write (dryRun:false) only after a clean dry run, for content inside the user's scope.
-- Do not edit templates or policies here. If a needed style or component is missing, stop and report the gap (policy changes go through policy.js with explicit authorization).
+- Report missing styles or components. For explicitly requested policy changes inspect aem_get_node, explain shared impact, preview aem_edit_node and apply only the agreed diff.
 - Keep evidence in the task directory (aem_save_evidence). Do not delete it until the user accepts the work.
 - Readback proves persistence, not visual fidelity. Visual claims need browser checks (render-check, AEM.compare, screenshots) at the agreed viewports.`;
 
@@ -35,13 +35,13 @@ ${RULES}
 Steps:
 1. aem_info. Confirm ${page} is inside the writable roots.
 2. ${template ? `If the page does not exist, aem_create_page under its parent with template ${template} (dry run, then dryRun:false).` : "Confirm the page exists (aem_get_page)."}
-3. Read the design: figma_get_design (task "${task}") or, in an authenticated Figma tab, the browser figma.js workflow for bound variables. Note sizes, gaps, padding, typography and component variants.
+3. Read the design: figma_get_design (task "${task}") or, in an authenticated Figma tab, the browser figma.js workflow for bound variables. Note sizes, gaps, padding, typography and component variants. Fetch truncated subtrees by node ID. Record each section’s frame width, offsets, alignment, spacing, text wrapping and image crop. Use the frame screenshot as a reference when available.
 4. aem_recipes: read the index, components.md, and the brand recipe that applies.
 5. aem_inventory on the page. Map each design section to allowed components and existing policy styles (match class geometry, not only names). Use aem_get_component for fields you have not used before.
 6. Find images with aem_find_assets. Upload only if uploads are in scope.
 7. aem_build with dryRun:true. Fix every error, then show me the plan summary and warnings.
 8. When the dry run is clean and in scope, aem_build with dryRun:false. Report the readback and receipt id.
-9. aem_check_page, then browser checks: render-check at desktop and mobile, AEM.compare for key measurements against the design. Save results with aem_save_evidence.
+9. aem_check_page, then browser checks: render-check at desktop and mobile, AEM.compare for key measurements against the design. Save results with aem_save_evidence. Compare at the reference width with author chrome disabled. Check section bounds first, then line breaks and crops. For mismatches within scope, dry-run aem_update with expected values, follow the same approval rules, and remeasure after each correction. Report unverified views and unsupported styles explicitly.
 10. Report: what was built, what matches, measured differences, and any missing styles or components (gaps, not workarounds).`,
           },
         },

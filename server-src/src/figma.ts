@@ -68,7 +68,9 @@ export interface SimpleNode {
   component?: string;
   text?: string;
   textStyle?: Record<string, unknown>;
-  box?: { w: number; h: number };
+  box?: { w: number; h: number; x?: number; y?: number };
+  sizing?: { horizontal?: string; vertical?: string; positioning?: string };
+  imageScaleMode?: string;
   layout?: Record<string, unknown>;
   fill?: string;
   stroke?: { color?: string; weight?: number };
@@ -82,7 +84,7 @@ export interface SimpleNode {
 }
 
 /** Reduce a Figma node tree to what matters for building a page. */
-export function simplify(node: any, components: Record<string, any> = {}, depth = 0, maxDepth = 8): SimpleNode | null {
+export function simplify(node: any, components: Record<string, any> = {}, depth = 0, maxDepth = 8, parentBox?: { x: number; y: number }): SimpleNode | null {
   if (!node || node.visible === false) return null;
   const out: SimpleNode = { id: node.id, name: node.name, type: node.type };
   if (node.type === "INSTANCE" && node.componentId) {
@@ -105,11 +107,27 @@ export function simplify(node: any, components: Record<string, any> = {}, depth 
     };
   }
   const bb = node.absoluteBoundingBox;
-  if (bb) out.box = { w: Math.round(bb.width), h: Math.round(bb.height) };
+  if (bb) {
+    out.box = { w: Math.round(bb.width), h: Math.round(bb.height) };
+    if (parentBox) {
+      out.box.x = Math.round(bb.x - parentBox.x);
+      out.box.y = Math.round(bb.y - parentBox.y);
+    }
+  }
+  if (node.layoutSizingHorizontal || node.layoutSizingVertical || node.layoutPositioning) {
+    out.sizing = {
+      horizontal: node.layoutSizingHorizontal,
+      vertical: node.layoutSizingVertical,
+      positioning: node.layoutPositioning,
+    };
+  }
   if (node.layoutMode && node.layoutMode !== "NONE") {
     out.layout = {
       mode: node.layoutMode,
       gap: node.itemSpacing,
+      primaryAlign: node.primaryAxisAlignItems,
+      counterAlign: node.counterAxisAlignItems,
+      crossAxisGap: node.counterAxisSpacing,
       padding: [node.paddingTop, node.paddingRight, node.paddingBottom, node.paddingLeft].map((v) => v ?? 0),
       wrap: node.layoutWrap === "WRAP" || undefined,
     };
@@ -117,7 +135,10 @@ export function simplify(node: any, components: Record<string, any> = {}, depth 
   for (const f of node.fills ?? []) {
     if (f.visible === false) continue;
     if (f.type === "SOLID" && !out.fill) out.fill = hex({ ...f.color, a: f.opacity ?? f.color?.a });
-    if (f.type === "IMAGE" && f.imageRef) out.imageRef = f.imageRef;
+    if (f.type === "IMAGE" && f.imageRef) {
+      out.imageRef = f.imageRef;
+      out.imageScaleMode = f.scaleMode;
+    }
   }
   const stroke = (node.strokes ?? []).find((x: any) => x.visible !== false && x.type === "SOLID");
   if (stroke) out.stroke = { color: hex({ ...stroke.color, a: stroke.opacity ?? stroke.color?.a }), weight: node.strokeWeight };
@@ -129,7 +150,7 @@ export function simplify(node: any, components: Record<string, any> = {}, depth 
   if (node.children?.length) {
     if (depth >= maxDepth) out.truncated = node.children.length;
     else {
-      const kids = node.children.map((c: any) => simplify(c, components, depth + 1, maxDepth)).filter(Boolean) as SimpleNode[];
+      const kids = node.children.map((c: any) => simplify(c, components, depth + 1, maxDepth, bb)).filter(Boolean) as SimpleNode[];
       if (kids.length) out.children = kids;
     }
   }

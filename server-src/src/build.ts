@@ -9,7 +9,7 @@ import { trimJcr } from "./jcr.js";
 
 export interface Receipt {
   id: string;
-  kind: "build" | "update" | "page";
+  kind: "build" | "update" | "page" | "node";
   task: string;
   createdAt: string;
   target: string;
@@ -246,9 +246,23 @@ export class Builder {
         if (!receipt.error) receipt.readback.mismatches.push(`${node.path}: not readable after write (${e.message})`);
       }
     }
-    if (!receipt.error && c.nodes.length > 1) {
-      const order = Object.keys(await this.aem.getJson(c.parentPath, 1)).filter((k) => c.nodes.some((n) => n.name === k));
-      if (order.join("|") !== c.nodes.map((n) => n.name).join("|")) receipt.readback.mismatches.push(`${c.parentPath}: new components are ordered ${order.join(", ")} (expected ${c.nodes.map((n) => n.name).join(", ")})`);
+    if (!receipt.error) {
+      try {
+        const parent = await this.aem.getJson(c.parentPath, 1);
+        const actual = Object.keys(parent).filter((key) => isNode(parent[key]));
+        const expected = [...nowChildren];
+        const [placement, anchor] = (plan.position || "last").split(" ");
+        let index = expected.length;
+        if (placement === "first") index = 0;
+        if (placement === "before") index = expected.indexOf(anchor);
+        if (placement === "after") index = expected.indexOf(anchor) + 1;
+        expected.splice(index, 0, ...c.nodes.map((node) => node.name));
+        if (actual.join("|") !== expected.join("|")) {
+          receipt.readback.mismatches.push(`${c.parentPath}: expected order ${expected.join(", ")}, found ${actual.join(", ")}`);
+        }
+      } catch (e: any) {
+        receipt.readback.mismatches.push(`${c.parentPath}: could not verify order (${e.message})`);
+      }
     }
     receipt.readback.ok = !receipt.error && receipt.readback.mismatches.length === 0;
     const file = this.saveReceipt(receipt);
@@ -260,7 +274,9 @@ export class Builder {
       warnings: c.warnings,
       receipt: { task, id: receipt.id, file },
       editorUrl: `${this.aem.cfg.url}/editor.html${c.page}.html`,
-      next: "Verify visually in the browser (render-check, AEM.compare) at the agreed viewports.",
+      next: receipt.readback.ok
+        ? "Verify visually in the browser (render-check, AEM.compare) at the agreed viewports."
+        : "Inspect the receipt and current page before retrying. Content may already exist.",
     };
   }
 

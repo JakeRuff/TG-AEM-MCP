@@ -97,3 +97,25 @@ Claude always shows the dry run first. Approve the write when the plan looks rig
 ## Updating
 
 The owner rebuilds the server (`server-src/README.md`), raises `version` in `plugins/aem-page-builder/.claude-plugin/plugin.json` and pushes. Teammates get the update from `/plugins`. Your settings are kept.
+
+## Direct node edits
+
+Set **Direct node edit paths** (`AEM_NODE_ROOTS` for standalone MCP) to a comma-separated list of existing JCR paths. Each entry covers that node and descendants. Leave it empty to disable direct edits. Restart the server and check `nodeRoots` in `aem_info`. For example, to allow one shared policy and one asset’s metadata, use
+
+```text
+/conf/site/settings/wcm/policies/site/components/title/policy_1,/content/dam/site/hero.jpg/jcr:content/metadata
+```
+
+Use the narrowest paths that fit your work. Direct edits bypass component dialog validation. A shared policy change can affect every page that uses it. The author account’s AEM permissions still apply. Standard page writes, binary uploads and publishing use their existing settings.
+
+1. Point the agent at the exact path. Use `aem_get_node` to inspect direct properties and child names.
+2. Call `aem_edit_node` with the following example arguments to preview the change.
+
+   ```json
+   {"path":"/content/dam/site/hero.jpg/jcr:content/metadata","task":"hero","set":{"dc:title":"Winter hiking"}}
+   ```
+
+3. Review the before and after values. To apply, repeat the same arguments with `dryRun` set to false and the returned `previewId`. Each preview works once in this session for ten minutes. The server checks the targeted values again before posting. A concurrent author can still change them between that check and the POST.
+4. Check `readback.ok` and the receipt before retrying. To restore a previous value, preview a new edit using the recorded value.
+
+The tool sets direct properties on existing nodes. It accepts strings, booleans, numbers and nonempty arrays of strings. Arrays replace the entire property. It excludes node deletion, property deletion, protected fields and binary data. Use `aem_upload_assets` for files.

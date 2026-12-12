@@ -16,6 +16,7 @@ export interface Config {
   source?: AemInstanceConfig; // optional older AEM instance to migrate from (read-only)
   /** Content writes are only permitted under these JCR paths. Empty = no writes. */
   allowedRoots: string[];
+  nodeRoots: string[];
   allowUploads: boolean;
   allowPublish: boolean;
   figmaToken?: string;
@@ -68,6 +69,7 @@ export function loadConfig(): Config {
       .split(",")
       .map((s) => s.trim().replace(/\/$/, ""))
       .filter(Boolean),
+    nodeRoots: (env("AEM_NODE_ROOTS") ?? "").split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean),
     allowUploads: bool("AEM_ALLOW_UPLOADS", false),
     allowPublish: bool("AEM_ALLOW_PUBLISH", false),
     figmaToken: env("FIGMA_TOKEN"),
