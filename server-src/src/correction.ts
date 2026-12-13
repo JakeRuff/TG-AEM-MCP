@@ -114,12 +114,17 @@ export class Correction {
           if (targets.length !== 1 || targets[0] !== el || crops.length !== 1 || crops[0] !== area)
             throw new Error("Choose a stable selector for the component and comparison crop across style changes.");
           if (!area.contains(el)) throw new Error("The comparison crop must include the component.");
-          const markers = ["data-cq-resource-path", "data-cq-path", "data-resource-path"].map(name => el.getAttribute(name));
+          const attributes = ["data-cq-resource-path", "data-cq-path", "data-resource-path"];
+          const markers = attributes.map(name => el.getAttribute(name));
           const generic = el.getAttribute("data-path");
           if (markers.some(value => value !== null && value !== path) ||
               (generic?.includes("/jcr:content/") && generic !== path)) throw new Error("Wrapper path does not match the authored section.");
           if (markers.includes(path)) return true;
-          return !!htmlId && el.id === htmlId && document.querySelectorAll("#" + CSS.escape(htmlId)).length === 1;
+          if (!htmlId || el.id !== htmlId || document.querySelectorAll("#" + CSS.escape(htmlId)).length !== 1) return false;
+          // AEM may put the path and authored ID on nested wrappers of the same component.
+          const escaped = CSS.escape(path);
+          const exactPath = attributes.map(name => `[${name}="${escaped}"]`).join(",");
+          return Array.from(document.querySelectorAll(exactPath)).every(node => node.contains(el) || el.contains(node));
         }, area, selector, crop, path, detail.htmlId);
         const bound = await checkTarget();
         if (!bound && !dryRun) throw new Error("Cannot verify the wrapper belongs to " + path + " at " + view.width + "px.");
@@ -172,7 +177,7 @@ export class Correction {
     if (winner < 0) return { ...trial, action: "no improvement", minimumGain: MIN_GAIN };
     const unverifiedWidths = trials.filter(t => !t.bound).map(t => t.width);
     if (unverifiedWidths.length) return { ...trial, previewOnly: true, unverifiedWidths,
-      next: "Choose a wrapper with the exact component path or its unique authored HTML ID. No write authorized." };
+      next: "Select the wrapper with the exact component path or an unambiguous authored ID. No write authorized." };
     if (!dryRun && JSON.stringify(approvedStyles) !== JSON.stringify(selected)) throw new Error("Preview and approve the winning IDs first.");
     const fingerprints: string[] = [];
     const review = !dryRun && pending ? { expected: pending.fingerprints } : { capture: fingerprints };

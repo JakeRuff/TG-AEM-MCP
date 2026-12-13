@@ -583,8 +583,8 @@ test("style trials verify the section at every width and again before writing", 
   const title = { "jcr:primaryType": "nt:unstructured", "sling:resourceType": "tg/components/title" };
   parent.hero = { ...title, id: "hero" };
   parent.footer = { ...title };
-  const html = (extra = "") => `<style>div{height:40px;background:blue}#ref,.cmp-title--display{background:red}</style>
-    <div id="ref"></div><div id="hero" ${extra}></div><div id="footer" data-path="${C}/footer"></div>`;
+  const html = (extra = "", wrapper = "") => `<style>div{height:40px;background:blue}#ref,.cmp-title--display{background:red}</style>
+    <div id="ref"></div><section ${wrapper}><div id="hero" ${extra}></div></section><div id="footer" data-path="${C}/footer"></div>`;
   const start = aem.log.length;
   try {
     page.testHtml = html(`data-path="${C}/hero"`);
@@ -602,6 +602,17 @@ test("style trials verify the section at every width and again before writing", 
     assert.equal(preview.update.results[0].action, "would update");
     page.testHtml = html(`data-cq-resource-path="${C}/footer"`);
     assert.match((await apply()).error, /path does not match/);
+
+    // The authored ID can be inside the decoration wrapper. A sibling is a different target.
+    const marker = `data-cq-path="${C}/hero"`;
+    page.testHtml = html("", marker);
+    const nested = await call("aem_auto_correct", args);
+    assert.equal(nested.update.results[0].action, "would update");
+    page.testHtml = html() + `<div ${marker}></div>`;
+    assert.match((await apply()).error, /Cannot verify/);
+    const conflict = await call("aem_auto_correct", args);
+    assert.equal(conflict.previewOnly, true, JSON.stringify(conflict));
+    assert.match((await apply()).error, /preview/);
 
     delete parent.hero.id;
     page.testHtml = html(`data-path="${C}/hero"`) + `<script>if (innerWidth > 500) document.querySelector("#hero").dataset.cqResourcePath="${C}/hero"</script>`;
