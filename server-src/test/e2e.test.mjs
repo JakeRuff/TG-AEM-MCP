@@ -760,8 +760,9 @@ test("a correction within rendering noise is not proposed", { skip: !process.env
   }
 });
 
-test("paired benchmark compares two crops to one Figma frame without writes", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+test("paired benchmark checks a shared page once and scores both crops without writes", { skip: !process.env.AEM_CHROME_PATH }, async t => {
   const { benchmark } = await import("./live.mjs");
+  const callTool = t.mock.method(client, "callTool");
   const page = aem.get(PAGE);
   page.testHtml = '<style>div{width:1px;height:1px}#a{background:black}#b{background:white}</style><div id="a"></div><div id="b"></div>';
   const start = aem.log.length;
@@ -774,6 +775,9 @@ test("paired benchmark compares two crops to one Figma frame without writes", { 
     assert.equal(result.delta.seconds, -30);
     assert.equal(result.delta.interventions, -2);
     assert.equal(result.delta.errors[0].error, -1);
+    const tools = callTool.mock.calls.map(call => call.arguments[0].name);
+    for (const name of ["aem_discover_site", "aem_inventory", "aem_check_page", "figma_preview"])
+      assert.equal(tools.filter(tool => tool === name).length, 1, name);
     assert.ok(aem.log.slice(start).every(r => r.method === "GET"));
   } finally {
     delete page.testHtml;
