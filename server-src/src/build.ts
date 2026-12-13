@@ -412,6 +412,7 @@ export class Builder {
             });
           }
         }
+        let styleClasses: [string[], string[]] | undefined;
         if (ch.styles) {
           const pol = await this.policies.policyFor(ctx, rel, rt);
           if (!pol) sink.errors.push(`The template maps no policy for ${rt} here; styles cannot be resolved.`);
@@ -419,6 +420,8 @@ export class Builder {
             const groups = this.policies.styleGroups(pol.node);
             const exp = this.policies.resolveStyles(groups, ch.styles.expected);
             const val = this.policies.resolveStyles(groups, ch.styles.value);
+            // An ID can keep its value while the policy changes what it renders.
+            styleClasses = [exp.classes, val.classes];
             sink.errors.push(...exp.errors, ...val.errors);
             const curIds = [current["cq:styleIds"] ?? []].flat().map(String);
             if (!sameValue([...exp.ids].sort(), [...curIds].sort())) stale.push(`styles (current: ${this.policies.labelsFor(groups, curIds).join(", ") || "none"})`);
@@ -449,7 +452,7 @@ export class Builder {
         // Bind the component and reviewed values to the exact Sling parameters.
         // Compare during both the whole-plan preflight and each component write.
         if (opts.review) {
-          const fingerprint = digest([ch.path, rt, current.id, entry.before, pairs]);
+          const fingerprint = digest([ch.path, rt, current.id, entry.before, pairs, styleClasses]);
           if ("capture" in opts.review) opts.review.capture[index] = fingerprint;
           else if (opts.review.expected[index] !== fingerprint) {
             results.push({ path: ch.path, action: "refused", errors: ["Resolved update changed since preview. Review a fresh dry run."] });

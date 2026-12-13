@@ -595,35 +595,44 @@ test("reviewed updates reject a remapped style on a later component before any P
     { type: "title", name: "review_style", title: "Styled" },
   ]);
   const path = MAIN + "/review_style";
-  const style = aem.get("/conf/wknd/settings/wcm/policies/wknd/components/title/policy_349626543823562/cq:styleGroups/item0/cq:styles/item0");
-  const original = style["cq:styleId"];
+  const styles = aem.get("/conf/wknd/settings/wcm/policies/wknd/components/title/policy_349626543823562/cq:styleGroups/item0/cq:styles");
+  const original = structuredClone(styles);
+  const style = styles.item0;
   const preview = () => call("aem_update", { page: PAGE, task: TASK, changes: [
     { path: MAIN + "/review_text", set: { "jcr:title": { expected: "Old", value: "New" } } },
     { path, styles: { expected: [], value: ["Underline"] } },
   ] });
   const apply = previewId => call("aem_apply_plan", { task: TASK, previewId, dryRun: false });
-  const first = await preview();
-  assert.ok(first.previewId, JSON.stringify(first));
   const start = aem.log.length;
   try {
-    style["cq:styleId"] = "9999999999999";
-    const refused = await apply(first.previewId);
-    assert.equal(refused.applied, false, JSON.stringify(refused));
-    assert.match(refused.results[1].errors.join(" "), /changed since preview/);
-    assert.ok(aem.log.slice(start).every(r => r.method !== "POST"));
-    const saved = await apply((await preview()).previewId);
+    for (const [key, value] of [["cq:styleId", "9999999999999"], ["cq:styleClasses", "cmp-title--alternate"]]) {
+      const plan = await preview();
+      assert.ok(plan.previewId, JSON.stringify(plan));
+      style[key] = value;
+      const refused = await apply(plan.previewId);
+      assert.equal(refused.applied, false, JSON.stringify(refused));
+      assert.match(refused.results[1].errors.join(" "), /changed since preview/);
+      assert.ok(aem.log.slice(start).every(r => r.method !== "POST"));
+    }
+    const fresh = await preview();
+    styles.item1["cq:styleClasses"] = "cmp-title--unrelated";
+    const saved = await apply(fresh.previewId);
     assert.deepEqual(saved.results.map(r => r.readback), ["ok", "ok"]);
     assert.equal(aem.get(MAIN + "/review_text")["jcr:title"], "New");
     assert.deepEqual(aem.get(path)["cq:styleIds"], [style["cq:styleId"]]);
-    const remove = await call("aem_update", { page: PAGE, task: TASK, changes: [
+    const remove = () => call("aem_update", { page: PAGE, task: TASK, changes: [
       { path, styles: { expected: ["Underline"], value: [] } },
     ] });
+    const byClass = await remove();
+    style["cq:styleClasses"] = original.item0["cq:styleClasses"];
+    assert.equal((await apply(byClass.previewId)).applied, false);
+    const byId = await remove();
     // Both the current component and its policy migrate while the removal is pending.
-    style["cq:styleId"] = original;
-    aem.get(path)["cq:styleIds"] = [original];
-    assert.equal((await apply(remove.previewId)).applied, false);
-    assert.deepEqual(aem.get(path)["cq:styleIds"], [original]);
+    style["cq:styleId"] = original.item0["cq:styleId"];
+    aem.get(path)["cq:styleIds"] = [style["cq:styleId"]];
+    assert.equal((await apply(byId.previewId)).applied, false);
+    assert.deepEqual(aem.get(path)["cq:styleIds"], [style["cq:styleId"]]);
   } finally {
-    style["cq:styleId"] = original;
+    Object.assign(styles, original);
   }
 });
