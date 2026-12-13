@@ -648,6 +648,23 @@ test("a style trial cannot switch its wrapper or comparison crop to a better-loo
   }
 });
 
+test("equally accurate style trials preserve an existing brand style", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  const parent = aem.get(C);
+  parent.hero = { "jcr:primaryType": "nt:unstructured", "sling:resourceType": "tg/components/title", id: "hero", "cq:styleIds": ["2001"] };
+  page.testHtml = `<style>div{height:40px;background:blue}#ref,.cmp-title--display,.cmp-title--small{background:red}</style>
+    <div id="ref"></div><div id="hero" class="cmp-title--brand"></div>`;
+  try {
+    const [ref] = await call("aem_render", { page: PAGE, selector: "#ref", widths: [800], summaryOnly: true });
+    const preview = await call("aem_auto_correct", { page: PAGE, section: "root/container/hero", selector: "#hero",
+      width: 800, reference: ref.captureId, candidates: [["1001"], ["2001", "1001"], ["1002"]] });
+    assert.deepEqual(preview.best.ids, ["2001", "1001"]);
+  } finally {
+    delete page.testHtml;
+    delete parent.hero;
+  }
+});
+
 test("Chromium measures responsive sections and trials policy classes before applying", { skip: !process.env.AEM_CHROME_PATH }, async () => {
   const page = aem.get(PAGE);
   const section = "root/container/kicker";
@@ -687,10 +704,12 @@ test("Chromium measures responsive sections and trials policy classes before app
     args.otherViews = [{ width: 600, reference: reports[2].captureId }];
     const preview = await call("aem_auto_correct", args);
     assert.equal(preview.best?.error, 0, JSON.stringify(preview));
+    assert.deepEqual(preview.best.ids, ["1001"]); // Adding Brand would look identical.
     assert.ok(preview.baseline.error > 0);
     assert.equal(aem.get(C + "/kicker")["cq:styleIds"], undefined);
     const applied = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
     assert.equal(applied.improved, true, JSON.stringify(applied));
+    assert.deepEqual(aem.get(C + "/kicker")["cq:styleIds"], ["1001"]);
     assert.ok(applied.learnedProfile, JSON.stringify(applied));
     const learnedMatch = await call("aem_find_similar", { ...scope, reference });
     assert.equal(learnedMatch.matches[0].visualError, 0);

@@ -145,12 +145,17 @@ export class Correction {
     const trials = await measure(true);
     let winner = -1;
     let gain = MIN_GAIN;
-    for (const [i] of candidates.entries()) {
+    let fewestChanges = Infinity;
+    for (const [i, candidate] of candidates.entries()) {
       const gains = trials.map(t => t.baseline.error - t.attempts[i].error);
       if (gains.some(g => g < 0)) continue;
       const total = gains.reduce((sum, g) => sum + g, 0);
-      if (total >= gain) {
+      // For identical matches, minimize additions and removals of authored styles.
+      const changes = ids.filter(id => !candidate.ids.includes(id)).length
+        + candidate.ids.filter(id => !ids.includes(id)).length;
+      if (total > gain || (total === gain && changes < fewestChanges)) {
         gain = total;
+        fewestChanges = changes;
         winner = i;
       }
     }
