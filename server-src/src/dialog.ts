@@ -67,6 +67,12 @@ export class ComponentRegistry {
     return this.resolve(normalize(resourceType), []);
   }
 
+  async requireComponent(resourceType: string) {
+    const comp = await this.component(resourceType);
+    if (!comp) throw new AemError(`Component not found: ${normalize(resourceType)}`, 404);
+    return comp;
+  }
+
   private resolve(rt: string, trail: string[]): Promise<ComponentInfo | null> {
     let p = this.comps.get(rt);
     if (!p) {
@@ -121,8 +127,7 @@ export class ComponentRegistry {
   }
 
   private async loadFields(rt: string): Promise<FieldSchema[]> {
-    const comp = await this.component(rt);
-    if (!comp) throw new AemError(`Component not found: ${rt}`, 404);
+    const comp = await this.requireComponent(rt);
     const acc = new Map<string, FieldSchema>();
     const hints = new Map<string, string>();
     const cx: Cx = { tabs: [], conditional: false, includes: [], lenientNames: false };

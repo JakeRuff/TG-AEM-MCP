@@ -371,13 +371,16 @@ export class Builder {
           results.push({ path: ch.path, action: "refused", errors: ["not a component (no sling:resourceType)"] });
           continue;
         }
-        const fields = await this.registry.fields(rt);
+        const edits = Object.entries(ch.set ?? {});
+        const stylesOnly = ch.styles && edits.length === 0;
+        if (stylesOnly) await this.registry.requireComponent(rt);
+        const fields = stylesOnly ? [] : await this.registry.fields(rt);
         const sink = newSink();
         const checks: ((actual: any) => string | undefined)[] = []; // readback, one per change
         const pairs: [string, string][] = [];
         const stale: string[] = [];
 
-        for (const [prop, { expected, value }] of Object.entries(ch.set ?? {})) {
+        for (const [prop, { expected, value }] of edits) {
           const schema = fields.find((f) => f.property === prop);
           if (!schema && !["id", "cq:panelTitle"].includes(prop)) {
             sink.errors.push(`"${prop}" is not a dialog field of ${rt}.`);

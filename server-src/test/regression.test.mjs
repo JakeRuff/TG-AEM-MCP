@@ -554,6 +554,41 @@ test("review IDs apply once, respect tasks and keep receipts when server markup 
   assert.equal(aem.get(change.path)["jcr:title"], "Second");
 });
 
+test("style-only updates require the deployed component and policy but skip dialog reads", async () => {
+  const cold = await connect();
+  const path = MAIN + "/title";
+  const original = structuredClone(aem.get(path));
+  const components = aem.get("/apps/wknd/components");
+  const title = components.title;
+  const preview = (styles, set) => callOn(cold, "aem_update", { page: PAGE, task: TASK, changes: [{ path, styles, set }] });
+  const apply = previewId => callOn(cold, "aem_apply_plan", { task: TASK, previewId, dryRun: false });
+  const start = aem.log.length;
+  try {
+    aem.faults.failedPath = "/apps/wknd/components/title/_cq_dialog.infinity.json";
+    const add = await preview({ expected: [], value: ["Underline"] }, {});
+    assert.ok(add.previewId, JSON.stringify(add));
+    const saved = await apply(add.previewId);
+    assert.equal(saved.results[0].readback, "ok", JSON.stringify(saved));
+    assert.deepEqual(aem.get(path)["cq:styleIds"], ["1568996484405"]);
+    assert.ok(aem.log.slice(start).every(r => !r.path.includes("_cq_dialog")));
+
+    const remove = { expected: ["Underline"], value: [] };
+    const mixed = await preview(remove, { "jcr:title": { expected: original["jcr:title"], value: "Changed" } });
+    assert.match(mixed.results[0].error, /_cq_dialog.*HTTP 500/);
+    const pending = await preview(remove);
+    assert.ok(pending.previewId, JSON.stringify(pending));
+    delete components.title;
+    const blocked = await apply(pending.previewId);
+    assert.match(blocked.results[0].error, /Component not found/);
+    assert.equal(aem.log.slice(start).filter(r => r.method === "POST").length, 1);
+  } finally {
+    components.title = title;
+    delete aem.faults.failedPath;
+    aem.get(MAIN).title = original;
+    await cold.close();
+  }
+});
+
 test("reviewed updates reject a remapped style on a later component before any POST", async () => {
   await write("root/container/container", [
     { type: "title", name: "review_text", title: "Old" },
