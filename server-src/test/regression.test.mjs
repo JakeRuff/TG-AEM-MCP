@@ -74,6 +74,27 @@ test("a page too large for one Sling read is still read completely", async () =>
   assert.equal(inv.containers.find((c) => c.rel === "root/container/container").children.length, 150);
 });
 
+test("policy and field lookups and a single edit skip unrelated large page content", async () => {
+  const page = BIG_PAGE;
+  const component = "wknd/components/title";
+  const container = "root/container/container";
+  const start = aem.log.length;
+  const policies = await call("aem_policy_groups", { page, component });
+  const title = await call("aem_get_component", { page, resourceType: component, container, fields: ["type"] });
+  assert.ok(title.policy.policy);
+  assert.equal(title.policy.policy, policies.containers.find(c => c.container === container).policy);
+  const layout = await call("aem_get_component", { page, resourceType: "wknd/components/container", container });
+  assert.ok(layout.policy.allowedChildren.resourceTypes.includes(component));
+  const path = page + "/jcr:content/" + container + "/teaser_2";
+  const update = await call("aem_update", { page, changes: [
+    { path, set: { "jcr:title": { expected: "Teaser 2", value: "Reviewed title" } } },
+  ] });
+  assert.ok(update.previewId, JSON.stringify(update));
+  const reads = aem.log.slice(start).map(r => r.path).filter(p => p.startsWith(page + "/"));
+  assert.equal(reads.length, 5, "one context per tool and one component read");
+  assert.ok(!reads.some(p => p.endsWith("/jcr:content.infinity.json")));
+});
+
 test("Title: heading levels are checked against the real dialog's options", async () => {
   const bad = await dry("root/container/container", [{ type: "title", title: "Hello", level: "h9" }]);
   assert.match(bad.errors.join("\n"), /"h9" is not an option of type \(h1, h2, h3, h4, h5, h6; the policy may allow fewer\)/);
@@ -531,4 +552,87 @@ test("review IDs apply once, respect tasks and keep receipts when server markup 
   const result = await call("aem_apply_plan", { ...apply, previewId: (await update()).previewId });
   assert.deepEqual(result.verification, { ok: true, assertions: 1 });
   assert.equal(aem.get(change.path)["jcr:title"], "Second");
+});
+
+test("style-only updates require the deployed component and policy but skip dialog reads", async () => {
+  const cold = await connect();
+  const path = MAIN + "/title";
+  const original = structuredClone(aem.get(path));
+  const components = aem.get("/apps/wknd/components");
+  const title = components.title;
+  const preview = (styles, set) => callOn(cold, "aem_update", { page: PAGE, task: TASK, changes: [{ path, styles, set }] });
+  const apply = previewId => callOn(cold, "aem_apply_plan", { task: TASK, previewId, dryRun: false });
+  const start = aem.log.length;
+  try {
+    aem.faults.failedPath = "/apps/wknd/components/title/_cq_dialog.infinity.json";
+    const add = await preview({ expected: [], value: ["Underline"] }, {});
+    assert.ok(add.previewId, JSON.stringify(add));
+    const saved = await apply(add.previewId);
+    assert.equal(saved.results[0].readback, "ok", JSON.stringify(saved));
+    assert.deepEqual(aem.get(path)["cq:styleIds"], ["1568996484405"]);
+    assert.ok(aem.log.slice(start).every(r => !r.path.includes("_cq_dialog")));
+
+    const remove = { expected: ["Underline"], value: [] };
+    const mixed = await preview(remove, { "jcr:title": { expected: original["jcr:title"], value: "Changed" } });
+    assert.match(mixed.results[0].error, /_cq_dialog.*HTTP 500/);
+    const pending = await preview(remove);
+    assert.ok(pending.previewId, JSON.stringify(pending));
+    delete components.title;
+    const blocked = await apply(pending.previewId);
+    assert.match(blocked.results[0].error, /Component not found/);
+    assert.equal(aem.log.slice(start).filter(r => r.method === "POST").length, 1);
+  } finally {
+    components.title = title;
+    delete aem.faults.failedPath;
+    aem.get(MAIN).title = original;
+    await cold.close();
+  }
+});
+
+test("reviewed updates reject a remapped style on a later component before any POST", async () => {
+  await write("root/container/container", [
+    { type: "title", name: "review_text", title: "Old" },
+    { type: "title", name: "review_style", title: "Styled" },
+  ]);
+  const path = MAIN + "/review_style";
+  const styles = aem.get("/conf/wknd/settings/wcm/policies/wknd/components/title/policy_349626543823562/cq:styleGroups/item0/cq:styles");
+  const original = structuredClone(styles);
+  const style = styles.item0;
+  const preview = () => call("aem_update", { page: PAGE, task: TASK, changes: [
+    { path: MAIN + "/review_text", set: { "jcr:title": { expected: "Old", value: "New" } } },
+    { path, styles: { expected: [], value: ["Underline"] } },
+  ] });
+  const apply = previewId => call("aem_apply_plan", { task: TASK, previewId, dryRun: false });
+  const start = aem.log.length;
+  try {
+    for (const [key, value] of [["cq:styleId", "9999999999999"], ["cq:styleClasses", "cmp-title--alternate"]]) {
+      const plan = await preview();
+      assert.ok(plan.previewId, JSON.stringify(plan));
+      style[key] = value;
+      const refused = await apply(plan.previewId);
+      assert.equal(refused.applied, false, JSON.stringify(refused));
+      assert.match(refused.results[1].errors.join(" "), /changed since preview/);
+      assert.ok(aem.log.slice(start).every(r => r.method !== "POST"));
+    }
+    const fresh = await preview();
+    styles.item1["cq:styleClasses"] = "cmp-title--unrelated";
+    const saved = await apply(fresh.previewId);
+    assert.deepEqual(saved.results.map(r => r.readback), ["ok", "ok"]);
+    assert.equal(aem.get(MAIN + "/review_text")["jcr:title"], "New");
+    assert.deepEqual(aem.get(path)["cq:styleIds"], [style["cq:styleId"]]);
+    const remove = () => call("aem_update", { page: PAGE, task: TASK, changes: [
+      { path, styles: { expected: ["Underline"], value: [] } },
+    ] });
+    const byClass = await remove();
+    style["cq:styleClasses"] = original.item0["cq:styleClasses"];
+    assert.equal((await apply(byClass.previewId)).applied, false);
+    const byId = await remove();
+    // Both the current component and its policy migrate while the removal is pending.
+    style["cq:styleId"] = original.item0["cq:styleId"];
+    aem.get(path)["cq:styleIds"] = [style["cq:styleId"]];
+    assert.equal((await apply(byId.previewId)).applied, false);
+    assert.deepEqual(aem.get(path)["cq:styleIds"], [style["cq:styleId"]]);
+  } finally {
+    Object.assign(styles, original);
+  }
 });

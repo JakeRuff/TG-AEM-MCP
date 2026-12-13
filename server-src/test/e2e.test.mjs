@@ -577,6 +577,105 @@ test("preview edits stay in isolated captures", { skip: !process.env.AEM_CHROME_
   }
 });
 
+test("style trials verify the section at every width and again before writing", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  const parent = aem.get(C);
+  const title = { "jcr:primaryType": "nt:unstructured", "sling:resourceType": "tg/components/title" };
+  parent.hero = { ...title, id: "hero" };
+  parent.footer = { ...title };
+  const html = (extra = "", wrapper = "") => `<style>div{height:40px;background:blue}#ref,.cmp-title--display{background:red}</style>
+    <div id="ref"></div><section ${wrapper}><div id="hero" ${extra}></div></section><div id="footer" data-path="${C}/footer"></div>`;
+  const start = aem.log.length;
+  try {
+    page.testHtml = html(`data-path="${C}/hero"`);
+    const refs = await call("aem_render", { page: PAGE, selector: "#ref", widths: [800,390], summaryOnly: true });
+    const args = { page: PAGE, section: "root/container/footer", selector: "#hero",
+      width: 800, reference: refs[0].captureId, candidates: [["1001"]] };
+    const apply = () => call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: ["1001"] });
+    assert.match((await call("aem_auto_correct", args)).error, /path does not match/);
+    assert.match((await apply()).error, /preview/);
+
+    // No path in the markup. A unique authored ID can still identify the component.
+    args.section = "root/container/hero";
+    page.testHtml = html();
+    const preview = await call("aem_auto_correct", args);
+    assert.equal(preview.update.results[0].action, "would update");
+    page.testHtml = html(`data-cq-resource-path="${C}/footer"`);
+    assert.match((await apply()).error, /path does not match/);
+
+    // The authored ID can be inside the decoration wrapper. A sibling is a different target.
+    const marker = `data-cq-path="${C}/hero"`;
+    page.testHtml = html("", marker);
+    const nested = await call("aem_auto_correct", args);
+    assert.equal(nested.update.results[0].action, "would update");
+    page.testHtml = html() + `<div ${marker}></div>`;
+    assert.match((await apply()).error, /Cannot verify/);
+    const conflict = await call("aem_auto_correct", args);
+    assert.equal(conflict.previewOnly, true, JSON.stringify(conflict));
+    assert.match((await apply()).error, /preview/);
+
+    delete parent.hero.id;
+    page.testHtml = html(`data-path="${C}/hero"`) + `<script>if (innerWidth > 500) document.querySelector("#hero").dataset.cqResourcePath="${C}/hero"</script>`;
+    args.otherViews = [{ width: 390, reference: refs[1].captureId }];
+    const trial = await call("aem_auto_correct", args);
+    assert.equal(trial.previewOnly, true);
+    assert.deepEqual(trial.unverifiedWidths, [390]);
+    assert.match((await apply()).error, /preview/);
+    assert.ok(aem.log.slice(start).every(r => r.method !== "POST"));
+  } finally {
+    delete page.testHtml;
+    delete parent.hero;
+    delete parent.footer;
+  }
+});
+
+test("a style trial cannot switch its wrapper or comparison crop to a better-looking sibling", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  const parent = aem.get(C);
+  parent.hero = { "jcr:primaryType": "nt:unstructured", "sling:resourceType": "tg/components/title" };
+  page.testHtml = `<style>div{height:40px;background:red}#hero{background:blue}</style>
+    <div id="hero" class="tile" data-cq-resource-path="${C}/hero"></div><div class="tile" id="sibling"></div>`;
+  const start = aem.log.length;
+  try {
+    const [ref] = await call("aem_render", { page: PAGE, selector: "#sibling", widths: [800], summaryOnly: true });
+    // The class has no visual effect. It only changes which tile matches the selector.
+    const first = ":nth-child(1 of .tile:not(.cmp-title--display))";
+    for (const target of [{ selector: first }, { selector: "#hero", compareSelector: first }]) {
+      const args = { page: PAGE, section: "root/container/hero", width: 800, reference: ref.captureId,
+        candidates: [["1001"]], ...target };
+      const preview = await call("aem_auto_correct", args);
+      assert.match(preview.error, /stable selector/, JSON.stringify(preview));
+      const apply = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: ["1001"] });
+      assert.match(apply.error, /preview/);
+    }
+    page.testHtml += "<style>.cmp-title--display{visibility:hidden}</style>";
+    const hidden = await call("aem_auto_correct", { page: PAGE, section: "root/container/hero",
+      selector: "#hero", width: 800, reference: ref.captureId, candidates: [["1001"]] });
+    assert.match(hidden.error, /stay visible/);
+    assert.ok(aem.log.slice(start).every(r => r.method !== "POST"));
+  } finally {
+    delete page.testHtml;
+    delete parent.hero;
+  }
+});
+
+test("equally accurate style trials preserve an existing brand style", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  const parent = aem.get(C);
+  parent.hero = { "jcr:primaryType": "nt:unstructured", "sling:resourceType": "tg/components/title", id: "hero", "cq:styleIds": ["2001"] };
+  page.testHtml = `<style>div{height:40px;background:blue}#ref,.cmp-title--display,.cmp-title--small{background:red}</style>
+    <div id="ref"></div><div id="hero" class="cmp-title--brand"></div>`;
+  try {
+    const [ref] = await call("aem_render", { page: PAGE, selector: "#ref", widths: [800], summaryOnly: true });
+    const preview = await call("aem_auto_correct", { page: PAGE, section: "root/container/hero", selector: "#hero",
+      width: 800, reference: ref.captureId, candidates: [["1001"], ["2001", "1001"], ["1002"]] });
+    assert.deepEqual(preview.best.ids, ["2001", "1001"]);
+  } finally {
+    delete page.testHtml;
+    delete parent.hero;
+  }
+});
+
 test("Chromium measures responsive sections and trials policy classes before applying", { skip: !process.env.AEM_CHROME_PATH }, async () => {
   const page = aem.get(PAGE);
   const section = "root/container/kicker";
@@ -584,7 +683,8 @@ test("Chromium measures responsive sections and trials policy classes before app
   Object.defineProperty(page, "testHtml", { configurable: true, get() {
     const active = aem.get(C + "/kicker")["cq:styleIds"]?.includes("1001");
     return `<style>body{margin:0}div{height:60px;background:blue}.cmp-title--display,#reference{background:red}
-      @media (max-width: 499px){#reference{background:blue}}</style><div id="reference"></div><div id="hero" class="${active ? "cmp-title--display" : ""}"></div>`;
+      @media (max-width: 499px){#reference{background:blue}}</style><div id="reference"></div>
+      <section id="frame"><div id="hero" data-cq-resource-path="${C}/kicker" class="${active ? "cmp-title--display" : ""}"></div></section>`;
   } });
   try {
     const rendered = await client.callTool({ name: "aem_render", arguments: { page: PAGE, selector: "#reference", widths: [800,390,600] } });
@@ -606,26 +706,43 @@ test("Chromium measures responsive sections and trials policy classes before app
     assert.deepEqual(site.conventions.map(c => c.width), [800,390]);
     assert.match(site.conventions[1].mediaQueries.join(), /499px/);
     assert.ok(site.conventions[0].surfaces.includes("rgb(255, 0, 0)"));
-    const args = { ...scope, section, selector, width: 800, reference };
+    const args = { ...scope, section, selector, compareSelector: "#frame", width: 800, reference };
     const unreviewed = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: ["1001"] });
     assert.match(unreviewed.error, /preview/);
+    const start = aem.log.length;
     const guarded = await call("aem_auto_correct", { ...args, otherViews: [{ width: 390, reference: reports[1].captureId }] });
     assert.equal(guarded.action, "no improvement", JSON.stringify(guarded));
     assert.equal(guarded.views[1].baseline.error, 0);
+    // Resolve the section and learned styles from the same page and template reads.
+    const reads = aem.log.slice(start).map(r => r.path);
+    assert.deepEqual(reads.filter(p => p.startsWith(PAGE + "/jcr:content.")), [PAGE + "/jcr:content.infinity.json"]);
+    assert.equal(reads.filter(p => p === "/bin/querybuilder.json").length, 1);
+    assert.equal(reads.filter(p => p.endsWith("/policy_title.infinity.json")).length, 1);
     args.otherViews = [{ width: 600, reference: reports[2].captureId }];
     const preview = await call("aem_auto_correct", args);
     assert.equal(preview.best?.error, 0, JSON.stringify(preview));
+    assert.deepEqual(preview.best.ids, ["1001"]); // Adding Brand would look identical.
     assert.ok(preview.baseline.error > 0);
     assert.equal(aem.get(C + "/kicker")["cq:styleIds"], undefined);
-    const applied = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
+    const apply = () => call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
+    const display = aem.get("/conf/tg/settings/wcm/policies/tg/components/title/policy_title/cq:styleGroups/item0/cq:styles/item0");
+    const original = display["cq:styleClasses"];
+    try {
+      display["cq:styleClasses"] = "changed-after-review";
+      assert.match((await apply()).error, /preview/);
+      assert.ok(aem.log.slice(start).every(r => r.method !== "POST"));
+    } finally {
+      display["cq:styleClasses"] = original;
+    }
+    const applied = await apply();
     assert.equal(applied.improved, true, JSON.stringify(applied));
+    assert.deepEqual(aem.get(C + "/kicker")["cq:styleIds"], ["1001"]);
     assert.ok(applied.learnedProfile, JSON.stringify(applied));
     const learnedMatch = await call("aem_find_similar", { ...scope, reference });
     assert.equal(learnedMatch.matches[0].visualError, 0);
     assert.ok(learnedMatch.matches[0].verifiedGain > 0);
     assert.deepEqual(applied.actualViews.map(v => v.error), [0, 0]);
-    const replay = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
-    assert.match(replay.error, /preview/);
+    assert.match((await apply()).error, /preview/);
     const detail = await call("aem_inspect_styles", { page: PAGE, section, selector, width: 800 });
     assert.equal(detail.metrics[0].background, "rgb(255, 0, 0)");
     assert.equal((await call("aem_compare_visual", { reference, actual: applied.actual.captureId })).error, 0);
@@ -654,8 +771,9 @@ test("a correction within rendering noise is not proposed", { skip: !process.env
   }
 });
 
-test("paired benchmark compares two crops to one Figma frame without writes", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+test("paired benchmark checks a shared page once and scores both crops without writes", { skip: !process.env.AEM_CHROME_PATH }, async t => {
   const { benchmark } = await import("./live.mjs");
+  const callTool = t.mock.method(client, "callTool");
   const page = aem.get(PAGE);
   page.testHtml = '<style>div{width:1px;height:1px}#a{background:black}#b{background:white}</style><div id="a"></div><div id="b"></div>';
   const start = aem.log.length;
@@ -668,6 +786,9 @@ test("paired benchmark compares two crops to one Figma frame without writes", { 
     assert.equal(result.delta.seconds, -30);
     assert.equal(result.delta.interventions, -2);
     assert.equal(result.delta.errors[0].error, -1);
+    const tools = callTool.mock.calls.map(call => call.arguments[0].name);
+    for (const name of ["aem_discover_site", "aem_inventory", "aem_check_page", "figma_preview"])
+      assert.equal(tools.filter(tool => tool === name).length, 1, name);
     assert.ok(aem.log.slice(start).every(r => r.method === "GET"));
   } finally {
     delete page.testHtml;

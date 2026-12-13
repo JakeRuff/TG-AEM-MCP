@@ -26,4 +26,4 @@ For a multi-section redesign or shared change, use the aem-reviewer agent when a
 
 Summarize expected and observed behavior, remaining issues, receipt or capture IDs and unverified states. Distinguish an author save, an asset upload and publication.
 
-For style optimization use aem_auto_correct only with a matching reference and crop. Include agreed breakpoint references in otherViews and inspect the proposed changes. A single improved crop cannot establish that the entire page improved.
+For style optimization use aem_auto_correct only with a matching reference and crop. Include agreed breakpoint references in otherViews and inspect the proposed changes. Use a wrapper with the component’s exact data-cq-resource-path, data-cq-path, data-resource-path or unique authored HTML ID. A previewOnly result cannot authorize a write. Verify the target with aem_get_page and aem_rendered_section.

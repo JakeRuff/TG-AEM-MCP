@@ -17,7 +17,7 @@ export interface PageContext {
   template?: string;
   editable: boolean;
   confRoot?: string;
-  content: any; // page jcr:content (complete, authoring metadata removed)
+  content: any; // jcr:content to the requested depth, authoring metadata removed
 }
 
 export interface ResolvedPolicy {
@@ -32,7 +32,7 @@ interface TemplateTrees {
   policies: any | null;
 }
 
-/** Reads editable-template policies (read-only; policy edits stay outside this server). */
+/** Resolves editable-template policies. Mutations go through the separate node editor. */
 export class PolicyResolver {
   private templates = new Map<string, Promise<TemplateTrees>>();
   private policyNodes = new Map<string, Promise<{ path: string; node: any } | null>>();
@@ -279,9 +279,10 @@ export class PolicyResolver {
     return out;
   }
 
-  /** Map readable labels ("Group / Label" or "Label") or class strings to cq:styleId values. */
-  resolveStyles(groups: StyleGroup[], requested: string[]): { ids: string[]; errors: string[] } {
+  /** Resolve each selection to its stored ID and the CSS classes it represents. */
+  resolveStyles(groups: StyleGroup[], requested: string[]) {
     const ids: string[] = [];
+    const classes: string[] = [];
     const errors: string[] = [];
     const perGroup = new Map<StyleGroup, number>();
     for (const req of requested) {
@@ -303,9 +304,10 @@ export class PolicyResolver {
         perGroup.set(g, n);
         if (n > 1 && !g.multiple) errors.push(`Style group "${g.label}" allows only one option.`);
         ids.push(s.id);
+        classes.push(s.classes);
       }
     }
-    return { ids, errors };
+    return { ids, classes, errors };
   }
 
   labelsFor(groups: StyleGroup[], ids: string[]): string[] {

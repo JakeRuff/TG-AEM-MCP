@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { AemClient, AemError } from "./aem.js";
 import { ComponentRegistry } from "./dialog.js";
-import { PolicyResolver } from "./policy.js";
+import { type PageContext, PolicyResolver } from "./policy.js";
 import { BuildPlan, Compiled, PlanCompiler, checkSwatches, checkReferences, convertField, getDeep, newSink } from "./plan.js";
 import { trimJcr } from "./jcr.js";
 
@@ -342,18 +342,20 @@ export class Builder {
   async update(
     page: string,
     changes: { path: string; set?: Record<string, { expected: unknown; value: unknown }>; styles?: { expected: string[]; value: string[] } }[],
-    opts: { dryRun: boolean; task: string }
+    opts: { dryRun: boolean; task: string; review?: { capture: string[] } | { expected: readonly string[] } }
   ) {
     const total = changes.reduce((n, c) => n + Object.keys(c.set ?? {}).length + (c.styles ? 1 : 0), 0);
     if (total > this.limits.updateChanges) throw new AemError(`Update has ${total} changes; the limit is ${this.limits.updateChanges}.`);
     if (!opts.dryRun) this.assertCanRecord(opts.task);
-    const ctx = await this.policies.pageContext(page);
+    // Policy resolution needs only the template. Load sibling controls lazily for form rules.
+    const ctx = await this.policies.pageContext(page, 0);
+    let formPage: PageContext | undefined;
     const results: any[] = [];
     const receipt = this.newReceipt("update", opts.task, ctx.page);
     receipt.updates = [];
     receipt.readback.ok = true;
 
-    for (const ch of changes) {
+    for (const [index, ch] of changes.entries()) {
       const entry = { path: ch.path, before: {} as Record<string, unknown>, after: {} as Record<string, unknown>, error: undefined as string | undefined };
       let wrote = false;
       try {
@@ -369,13 +371,16 @@ export class Builder {
           results.push({ path: ch.path, action: "refused", errors: ["not a component (no sling:resourceType)"] });
           continue;
         }
-        const fields = await this.registry.fields(rt);
+        const edits = Object.entries(ch.set ?? {});
+        const stylesOnly = ch.styles && edits.length === 0;
+        if (stylesOnly) await this.registry.requireComponent(rt);
+        const fields = stylesOnly ? [] : await this.registry.fields(rt);
         const sink = newSink();
         const checks: ((actual: any) => string | undefined)[] = []; // readback, one per change
         const pairs: [string, string][] = [];
         const stale: string[] = [];
 
-        for (const [prop, { expected, value }] of Object.entries(ch.set ?? {})) {
+        for (const [prop, { expected, value }] of edits) {
           const schema = fields.find((f) => f.property === prop);
           if (!schema && !["id", "cq:panelTitle"].includes(prop)) {
             sink.errors.push(`"${prop}" is not a dialog field of ${rt}.`);
@@ -407,6 +412,7 @@ export class Builder {
             });
           }
         }
+        let styleClasses: [string[], string[]] | undefined;
         if (ch.styles) {
           const pol = await this.policies.policyFor(ctx, rel, rt);
           if (!pol) sink.errors.push(`The template maps no policy for ${rt} here; styles cannot be resolved.`);
@@ -414,6 +420,8 @@ export class Builder {
             const groups = this.policies.styleGroups(pol.node);
             const exp = this.policies.resolveStyles(groups, ch.styles.expected);
             const val = this.policies.resolveStyles(groups, ch.styles.value);
+            // An ID can keep its value while the policy changes what it renders.
+            styleClasses = [exp.classes, val.classes];
             sink.errors.push(...exp.errors, ...val.errors);
             const curIds = [current["cq:styleIds"] ?? []].flat().map(String);
             if (!sameValue([...exp.ids].sort(), [...curIds].sort())) stale.push(`styles (current: ${this.policies.labelsFor(groups, curIds).join(", ") || "none"})`);
@@ -427,7 +435,10 @@ export class Builder {
           const policy = await this.policies.policyFor(ctx, rel, rt);
           checkSwatches(fields, entry.after, policy?.node, sink, ch.path);
         }
-        checkConditions(sink.conditions, [formScope(ctx.content, rel)], sink.errors);
+        if (sink.conditions.length) {
+          formPage ??= await this.policies.pageContext(page);
+          checkConditions(sink.conditions, [formScope(formPage.content, rel)], sink.errors);
+        }
         await checkReferences(this.aem, sink);
 
         if (sink.errors.length) {
@@ -437,6 +448,16 @@ export class Builder {
         if (stale.length) {
           results.push({ path: ch.path, action: "skipped", reason: `current value differs from expected: ${stale.join(", ")}` });
           continue;
+        }
+        // Bind the component and reviewed values to the exact Sling parameters.
+        // Compare during both the whole-plan preflight and each component write.
+        if (opts.review) {
+          const fingerprint = digest([ch.path, rt, current.id, entry.before, pairs, styleClasses]);
+          if ("capture" in opts.review) opts.review.capture[index] = fingerprint;
+          else if (opts.review.expected[index] !== fingerprint) {
+            results.push({ path: ch.path, action: "refused", errors: ["Resolved update changed since preview. Review a fresh dry run."] });
+            continue;
+          }
         }
         if (opts.dryRun) {
           results.push({ path: ch.path, action: "would update", set: entry.after, warnings: sink.warnings });

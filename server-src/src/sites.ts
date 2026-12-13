@@ -19,6 +19,19 @@ type Sample = { page: string; section: string; selector: string; width: number }
 type Pattern = { verifiedGain?: number; samples?: { width: number; captureId: string; selector: string; metrics?: unknown }[]; page: string; section: string; type: string; styles: string[]; terms: string; previewUrl: string };
 const hash = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 
+// A legacy page can contain duplicate authored IDs, even if only one is rendered.
+function uniqueHtmlId(content: unknown, id: unknown) {
+  if (typeof id !== "string" || !id.trim()) return;
+  let count = 0;
+  function visit(node: unknown) {
+    if (count > 1 || !node || typeof node !== "object" || Array.isArray(node)) return;
+    if ("id" in node && node.id === id) count++;
+    for (const child of Object.values(node)) visit(child);
+  }
+  visit(content);
+  return count === 1 ? id : undefined;
+}
+
 function copyGrid(grid: any, rel: string, omissions: string[]) {
   if (!grid || typeof grid !== "object" || Array.isArray(grid)) return;
   const result: Record<string, unknown> = {};
@@ -47,21 +60,24 @@ export class Sites {
   constructor(private client: AemClient, private policies: PolicyResolver, private registry: ComponentRegistry,
     private builder: Builder, private directory: string, private visual: Visual) {}
 
-  async describe(page: string, section: string) {
-    const ctx = await this.policies.pageContext(page);
+  async describe(ctx: PageContext, section: string) {
     const node = getDeep(ctx.content, section) as any;
     const type = node?.["sling:resourceType"];
     if (!type) throw new Error("Choose a component relative to jcr:content.");
     const policy = await this.policies.policyFor(ctx, section, type);
     const groups = this.policies.styleGroups(policy?.node);
     const ids = [node["cq:styleIds"] ?? []].flat().map(String);
-    return { type, policy: policy?.path, groups, ids, styles: this.policies.labelsFor(groups, ids) };
+    return { type, htmlId: uniqueHtmlId(ctx.content, node.id), policy: policy?.path, groups, ids, styles: this.policies.labelsFor(groups, ids) };
   }
 
-  private async profile({ siteRoot, page }: Scope) {
+  private async profile({ siteRoot, page }: Scope, depth: 0 | "infinity" = "infinity") {
     if (page !== siteRoot && !page.startsWith(siteRoot + "/")) throw new Error("Page outside siteRoot");
     this.policies.clear();
-    const ctx = await this.policies.pageContext(page);
+    const ctx = await this.policies.pageContext(page, depth);
+    return this.profileFor(ctx, siteRoot);
+  }
+
+  private async profileFor(ctx: PageContext, siteRoot: string) {
     const mappings: Record<string, unknown> = Object.create(null);
     if (ctx.editable) {
       const template = await this.policies.trees(ctx.template!);
@@ -146,7 +162,7 @@ export class Sites {
     const learned: Pattern[] = [];
     for (const page of new Set(args.references.length ? args.references : [args.page])) {
       if (page !== args.siteRoot && !page.startsWith(args.siteRoot + "/")) throw new Error("Reference outside siteRoot");
-      const ref = await this.policies.pageContext(page);
+      const ref = page === ctx.page ? ctx : await this.policies.pageContext(page);
       if (ref.template !== ctx.template) throw new Error("Learn different templates in separate profiles.");
       learned.push(...await this.patterns(ref));
     }
@@ -154,10 +170,10 @@ export class Sites {
       const pattern = learned.find(p => p.page === sample.page && p.section === sample.section);
       if (!pattern) throw new Error("Sample must identify a component in the reference pages.");
       const { data, metrics } = await this.visual.browser(sample.page, async open =>
-        this.visual.capture(await open(sample.width), sample.selector));
+        this.visual.capture(await open(sample.width), sample.selector, 5));
       const captureId = this.visual.save(data);
       pattern.samples ??= [];
-      pattern.samples.push({ width: sample.width, selector: sample.selector, captureId, metrics: metrics.slice(0, 5) });
+      pattern.samples.push({ width: sample.width, selector: sample.selector, captureId, metrics });
     }
     const replaced = new Set(args.references.length ? args.references : [args.page]);
     const previous = this.read(profileId);
@@ -181,8 +197,8 @@ export class Sites {
     renameSync(tmp, join(dir, profileId + ".json"));
   }
 
-  async priorStyles(scope: Scope, type: string) {
-    const { profileId } = await this.profile(scope);
+  async priorStyles(ctx: PageContext, siteRoot: string, type: string) {
+    const { profileId } = await this.profileFor(ctx, siteRoot);
     return this.read(profileId).filter(p => p.type === type && p.verifiedGain)
       .sort((a,b) => b.verifiedGain! - a.verifiedGain!).slice(0, 4).map(p => p.styles);
   }
@@ -200,7 +216,7 @@ export class Sites {
   }
 
   async find(args: Scope & { query: string; limit: number; reference?: string }) {
-    const { profileId } = await this.profile(args);
+    const { profileId } = await this.profile(args, 0);
     const tokens = new Set(args.query.toLowerCase().match(/[\p{L}\p{N}]+/gu));
     if (!tokens.size && !args.reference) throw new Error("Supply search keywords or a reference capture ID.");
     const reference = args.reference ? this.visual.read(args.reference) : undefined;
