@@ -95,27 +95,32 @@ export class Correction {
       for (const view of views) {
         const reference = this.visual.read(view.reference);
         const tab = await open(view.width);
+        // Keep the same DOM nodes throughout the trial. A class change can make a
+        // selector match a different sibling even when it still has exactly one match.
+        const area = await this.visual.captureTarget(tab, crop);
+        const wrapper = selector === crop ? area : await tab.$(selector);
+        if (!wrapper) throw new Error("Component wrapper missing.");
         const capture = async () => {
-          const { data } = await this.visual.capture(tab, crop, 1);
+          const { data } = await this.visual.capture(tab, area, 1);
           retainedBytes += data.byteLength;
           if (retainedBytes > 96 * 1024 * 1024) throw new Error("Capture budget exceeded. Use smaller sections or fewer candidates.");
           return { data, ...this.visual.difference(reference, PNG.sync.read(Buffer.from(data))) };
         };
         const baseline = await capture();
-        const wrappers = await tab.$$(selector);
-        if (wrappers.length !== 1) throw new Error("Choose a unique component wrapper.");
-        const wrapper = wrappers[0];
-        // Classes alone cannot distinguish two unstyled siblings. Require independent
-        // evidence on the exact wrapper at every width, including on the fresh render.
-        const bound = await wrapper.evaluate((el, crop, path, htmlId) => {
-          if (!document.querySelector(crop)?.contains(el)) throw new Error("The comparison crop must include the component.");
+        const checkTarget = () => wrapper.evaluate((el, area, selector, crop, path, htmlId) => {
+          const targets = document.querySelectorAll(selector);
+          const crops = crop === selector ? targets : document.querySelectorAll(crop);
+          if (targets.length !== 1 || targets[0] !== el || crops.length !== 1 || crops[0] !== area)
+            throw new Error("Choose a stable selector for the component and comparison crop across style changes.");
+          if (!area.contains(el)) throw new Error("The comparison crop must include the component.");
           const markers = ["data-cq-resource-path", "data-cq-path", "data-resource-path"].map(name => el.getAttribute(name));
           const generic = el.getAttribute("data-path");
           if (markers.some(value => value !== null && value !== path) ||
               (generic?.includes("/jcr:content/") && generic !== path)) throw new Error("Wrapper path does not match the authored section.");
           if (markers.includes(path)) return true;
           return !!htmlId && el.id === htmlId && document.querySelectorAll("#" + CSS.escape(htmlId)).length === 1;
-        }, crop, path, detail.htmlId);
+        }, area, selector, crop, path, detail.htmlId);
+        const bound = await checkTarget();
         if (!bound && !dryRun) throw new Error("Cannot verify the wrapper belongs to " + path + " at " + view.width + "px.");
         const attempts = [];
         if (trial) {
@@ -128,6 +133,7 @@ export class Correction {
               el.classList.add(...add);
             }, original, current, candidate.classes);
             attempts.push(await capture());
+            if (await checkTarget() !== bound) throw new Error("Component identity changed during style trial.");
           }
         }
         await tab.close();

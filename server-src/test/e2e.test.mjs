@@ -618,6 +618,36 @@ test("style trials verify the section at every width and again before writing", 
   }
 });
 
+test("a style trial cannot switch its wrapper or comparison crop to a better-looking sibling", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  const parent = aem.get(C);
+  parent.hero = { "jcr:primaryType": "nt:unstructured", "sling:resourceType": "tg/components/title" };
+  page.testHtml = `<style>div{height:40px;background:red}#hero{background:blue}</style>
+    <div id="hero" class="tile" data-cq-resource-path="${C}/hero"></div><div class="tile" id="sibling"></div>`;
+  const start = aem.log.length;
+  try {
+    const [ref] = await call("aem_render", { page: PAGE, selector: "#sibling", widths: [800], summaryOnly: true });
+    // The class has no visual effect. It only changes which tile matches the selector.
+    const first = ":nth-child(1 of .tile:not(.cmp-title--display))";
+    for (const target of [{ selector: first }, { selector: "#hero", compareSelector: first }]) {
+      const args = { page: PAGE, section: "root/container/hero", width: 800, reference: ref.captureId,
+        candidates: [["1001"]], ...target };
+      const preview = await call("aem_auto_correct", args);
+      assert.match(preview.error, /stable selector/, JSON.stringify(preview));
+      const apply = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: ["1001"] });
+      assert.match(apply.error, /preview/);
+    }
+    page.testHtml += "<style>.cmp-title--display{visibility:hidden}</style>";
+    const hidden = await call("aem_auto_correct", { page: PAGE, section: "root/container/hero",
+      selector: "#hero", width: 800, reference: ref.captureId, candidates: [["1001"]] });
+    assert.match(hidden.error, /stay visible/);
+    assert.ok(aem.log.slice(start).every(r => r.method !== "POST"));
+  } finally {
+    delete page.testHtml;
+    delete parent.hero;
+  }
+});
+
 test("Chromium measures responsive sections and trials policy classes before applying", { skip: !process.env.AEM_CHROME_PATH }, async () => {
   const page = aem.get(PAGE);
   const section = "root/container/kicker";
@@ -625,7 +655,8 @@ test("Chromium measures responsive sections and trials policy classes before app
   Object.defineProperty(page, "testHtml", { configurable: true, get() {
     const active = aem.get(C + "/kicker")["cq:styleIds"]?.includes("1001");
     return `<style>body{margin:0}div{height:60px;background:blue}.cmp-title--display,#reference{background:red}
-      @media (max-width: 499px){#reference{background:blue}}</style><div id="reference"></div><div id="hero" data-cq-resource-path="${C}/kicker" class="${active ? "cmp-title--display" : ""}"></div>`;
+      @media (max-width: 499px){#reference{background:blue}}</style><div id="reference"></div>
+      <section id="frame"><div id="hero" data-cq-resource-path="${C}/kicker" class="${active ? "cmp-title--display" : ""}"></div></section>`;
   } });
   try {
     const rendered = await client.callTool({ name: "aem_render", arguments: { page: PAGE, selector: "#reference", widths: [800,390,600] } });
@@ -647,7 +678,7 @@ test("Chromium measures responsive sections and trials policy classes before app
     assert.deepEqual(site.conventions.map(c => c.width), [800,390]);
     assert.match(site.conventions[1].mediaQueries.join(), /499px/);
     assert.ok(site.conventions[0].surfaces.includes("rgb(255, 0, 0)"));
-    const args = { ...scope, section, selector, width: 800, reference };
+    const args = { ...scope, section, selector, compareSelector: "#frame", width: 800, reference };
     const unreviewed = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: ["1001"] });
     assert.match(unreviewed.error, /preview/);
     const guarded = await call("aem_auto_correct", { ...args, otherViews: [{ width: 390, reference: reports[1].captureId }] });

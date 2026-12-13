@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import puppeteer, { type Page } from "puppeteer-core";
+import puppeteer, { type ElementHandle, type Page } from "puppeteer-core";
 import { PNG } from "pngjs";
 import { z } from "zod";
 import { AemClient } from "./aem.js";
@@ -184,11 +184,17 @@ export class Visual {
     });
   }
 
-  async capture(tab: Page, selector: string, metricLimit = 101) {
-    const width = tab.viewport()!.width;
+  async captureTarget(tab: Page, selector: string) {
     const el = await tab.waitForSelector(selector, { visible: true, timeout: 5000 });
     if (!el) throw new Error("Section missing");
     if ((await tab.$$(selector)).length !== 1) throw new Error("Choose a unique selector.");
+    return el;
+  }
+
+  async capture(tab: Page, target: string | ElementHandle<Element>, metricLimit = 101) {
+    const width = tab.viewport()!.width;
+    const el = typeof target === "string" ? await this.captureTarget(tab, target) : target;
+    if (typeof target !== "string" && !(await el.isVisible())) throw new Error("The comparison crop must stay visible.");
     await el.scrollIntoView();
     const metrics = await el.evaluate(async (root, limit) => {
       const images = Array.from(root.querySelectorAll("img"));
