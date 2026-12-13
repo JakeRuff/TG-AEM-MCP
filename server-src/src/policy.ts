@@ -17,7 +17,7 @@ export interface PageContext {
   template?: string;
   editable: boolean;
   confRoot?: string;
-  content: any; // page jcr:content (complete, authoring metadata removed)
+  content: any; // jcr:content to the requested depth, authoring metadata removed
 }
 
 export interface ResolvedPolicy {
@@ -32,7 +32,7 @@ interface TemplateTrees {
   policies: any | null;
 }
 
-/** Reads editable-template policies (read-only; policy edits stay outside this server). */
+/** Resolves editable-template policies. Mutations go through the separate node editor. */
 export class PolicyResolver {
   private templates = new Map<string, Promise<TemplateTrees>>();
   private policyNodes = new Map<string, Promise<{ path: string; node: any } | null>>();

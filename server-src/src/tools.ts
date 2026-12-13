@@ -31,8 +31,8 @@ function fail(e: unknown) {
   return { content: [{ type: "text" as const, text: `ERROR: ${msg}` }], isError: true };
 }
 const instanceArg = z.enum(["target", "source"]).default("target").describe("'target' = the AEM 6.5 author you build in; 'source' = an older AEM to migrate from (read-only, AEM_SOURCE_URL)");
-const dryRunArg = z.boolean().default(true).describe("Default true: validate and report only. Pass false to write, after the dry run is clean and the change is in the user's scope.");
-const taskArg = z.string().default("default").describe("Task id; receipts and evidence are stored under <AEM_TASK_DIR>/<task>/");
+const dryRunArg = z.boolean().default(true).describe("Set false only after a clean preview within the approved scope.");
+const taskArg = z.string().default("default").describe("Task ID for receipts and evidence.");
 
 /**
  * Short field signature for inventories, e.g. "type:select[h1|h2]" or "actions:multifield{link!,text!}".
@@ -121,7 +121,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   }
 
   server.registerTool("aem_policy_groups", {
-    description: "Read all template mappings for a resource type, grouped by container. Includes policy paths, style IDs, labels and CSS classes. For a specific authored node use aem_inspect_styles.",
+    description: "Compare style IDs, labels and classes across template containers. Use aem_inspect_styles for one instance.",
     inputSchema: policyQuery,
   }, wrap(({ page, component }: { page: string; component: string }) => policyGroups(policies, page, component)));
 
@@ -174,7 +174,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   }, wrap((args: Parameters<Sites["discover"]>[0]) => sites.discover(args)));
 
   server.registerTool("aem_learn_patterns", {
-    description: "Index approved references under siteRoot using the page template. Defaults to the page itself. Optionally pair authored section paths with rendered CSS selectors and widths to remember screenshots and computed styles.",
+    description: "Learn approved same-template pages under siteRoot. Defaults to page. Supply section samples to store rendered examples.",
     inputSchema: { ...scope, references: z.array(pagePath).max(20).default([]),
       samples: z.array(z.object({ ...section, selector: z.string().min(1), width: shot.width })).max(10).default([]) },
   }, wrap((args: Parameters<Sites["learn"]>[0]) => sites.learn(args)));
@@ -192,7 +192,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   };
 
   server.registerTool("aem_find_similar", {
-    description: "Find learned sections by keywords from a mockup, component names, child types, headings and styles within this site's template and policy profile. Supply figmaUrl or reference capture ID to rank visual samples by pixel difference.",
+    description: "Search learned sections in this site and template by keyword, Figma frame URL or reference capture ID.",
     inputSchema: { ...scope, query: z.string().default(""), figmaUrl: z.string().optional(), reference: captureId.optional(), limit: z.number().int().min(1).max(20).default(5) },
   }, wrap(async (args: Parameters<Sites["find"]>[0] & { figmaUrl?: string }) => {
     if (args.figmaUrl && args.reference) throw new Error("Choose figmaUrl or reference.");
@@ -201,7 +201,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   }));
 
   server.registerTool("aem_clone_section", {
-    description: "Rebuild a same-site reference section (relative to jcr:content) under target page/parent. Overrides apply to root dialog fields. Review the dry-run tree, omissions, links and assets. Apply the same request within ten minutes. Copies dialog fields, component children and standard responsive grid settings.",
+    description: "Rebuild a native section under page/parent. Override root fields only. Review the tree, grid, omissions, links and assets. Repeat approved inputs within ten minutes.",
     inputSchema: { ...scope, ...writeOptions, reference: pagePath, section: relativePath, parent: relativePath,
       fields: z.record(z.string(), z.unknown()).default({}) },
   }, wrap((args: Parameters<Sites["clone"]>[0]) => sites.clone(args)));
@@ -225,9 +225,8 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
           const tab = await open(width);
           const edits = preview?.filter(edit => !edit.atWidths || edit.atWidths.includes(width)) ?? [];
           const capture = async (previewOnly: boolean) => {
-            const { data, ...report } = await visual.capture(tab, selector);
-            reports.push({ ...report, previewOnly, metrics: summaryOnly ? report.metrics.slice(0, 1) : report.metrics,
-              captureId: visual.save(data) });
+            const { data, ...report } = await visual.capture(tab, selector, summaryOnly ? 1 : undefined);
+            reports.push({ ...report, previewOnly, captureId: visual.save(data) });
             if (!summaryOnly) images.push({ type: "image", mimeType: "image/png", data: Buffer.from(data).toString("base64") });
           };
           if (includeBaseline && edits.length) await capture(false);
@@ -246,7 +245,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   }, wrap(async ({ reference, actual }: { reference: string; actual: string }) => visual.compare(reference, actual)));
 
   server.registerTool("aem_inspect_styles", {
-    description: "Resolve current style IDs for an authored section relative to jcr:content. Supply its CSS selector to measure actual computed styles.",
+    description: "Resolve styles for a component below jcr:content. Add a selector for computed browser styles.",
     inputSchema: { ...section, selector: z.string().optional(), width: shot.width },
   }, wrap(async ({ page, section, selector, width }: { page: string; section: string; selector?: string; width: number }) => {
     const detail = await sites.describe(page, section);
@@ -256,7 +255,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   }));
 
   server.registerTool("aem_snapshot", {
-    description: "Save a local before-image of an existing authored component. Supply its snapshotId with the subsequent update receipt to verify the rollback baseline.",
+    description: "Snapshot an authored component for optional baseline verification during rollback.",
     inputSchema: { ...section, task: taskArg },
   }, wrap(async ({ page, section, task }: { page: string; section: string; task: string }) => {
     const path = page + "/jcr:content/" + section;
@@ -299,7 +298,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
 
   const corrector = new Correction(visual, sites, policies, builder);
   server.registerTool("aem_auto_correct", {
-    description: "Trial policy styles on a unique wrapper. Include matching otherViews for responsive layouts. Preview first. Apply the same request within ten minutes with approvedStyles set to best.ids. Rechecks each saved view.",
+    description: "Preview policy styles on a unique wrapper. Writes require a component path or unique authored ID at every width. If eligible, repeat within ten minutes with approvedStyles set to best.ids.",
     inputSchema: { ...correction.shape, ...writeOptions },
   }, wrap((args: Parameters<Correction["run"]>[0]) => corrector.run(args)));
 
@@ -309,7 +308,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     "aem_info",
     {
       title: "Connection and guardrails",
-      description: "Check the AEM connection(s) and show the server's write boundaries (writable roots, uploads, publishing) and task directory. Call first.",
+      description: "Check connections, write scopes, capabilities and task directory.",
       inputSchema: {},
     },
     wrap(async () => {
@@ -445,7 +444,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "Component details",
       description:
-        "Dialog schema for one component (use fields to select names, includeExample:true to load example content) (labels, options, multifield subfields, tabs, conditional and policy-driven fields), its super-type chain, and real usages. Set exampleRoot to the relevant brand or reference page and exampleLimit for several variants. With a page: the policy, styles and settings that apply in the given container, plus every other container where the template maps a different policy for it.",
+        "Inspect dialog fields, options and supertypes. With page, resolve policy, styles and allowed children by container. Use fields to narrow results and includeExample for real content.",
       inputSchema: {
         resourceType: z.string(),
         page: z.string().optional().describe("Page whose template policies to read"),
@@ -464,7 +463,10 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       const out: any = { ...info, fields: fields ? allFields.filter(f => fields.includes(f.property)) : allFields };
       if (fields) out.missingFields = fields.filter(name => !allFields.some(f => f.property === name));
       if (page) {
-        const ctx = await policies.pageContext(page);
+        // Only containers can inherit their allowed children from authored ancestors.
+        const parent = container?.replace(/^jcr:content\/?/, "").replace(/\/$/, "");
+        const depth = !info.isContainer ? 0 : parent ? parent.split("/").length : "infinity";
+        const ctx = await policies.pageContext(page, depth);
         exampleRoot ??= ctx.page;
         const describe = async (rel: string) => {
           const pol = await policies.policyFor(ctx, `${rel}/__new__`, info.resourceType);
@@ -479,7 +481,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
           }
           return d;
         };
-        if (container) out.policy = await describe(container.replace(/^jcr:content\/?/, "").replace(/\/$/, ""));
+        if (parent !== undefined) out.policy = await describe(parent);
         else out.policies = await Promise.all((await policies.mappingsFor(ctx, info.resourceType)).map((m) => describe(m.container)));
       }
       if (includeExample ?? (exampleLimit > 1 || !!argsExampleRoot)) {
@@ -554,7 +556,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "Map an existing AEM page (migration)",
       description:
-        "Compact map of an existing page for migration: each component's path, resource type and authored properties, forms kept in full (field names, service config), and Experience Fragments expanded one level. Captures behaviour that visual inspection misses.",
+        "Map a migration source with component paths, types and properties. Retains forms and expands Experience Fragments one level.",
       inputSchema: { path: z.string(), instance: instanceArg, expandFragments: z.boolean().default(true), task: taskArg.optional() },
     },
     wrap(async ({ path, instance, expandFragments, task }: { path: string; instance: "target" | "source"; expandFragments: boolean; task?: string }) => {
@@ -622,7 +624,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     "aem_recipes",
     {
       title: "AEM workflow guides",
-      description: "Read bundled AEM workflows. Without names, lists them with the index. Recipes are knowledge aids; live inventory and policies decide what is supported.",
+      description: "Read bundled workflows by name, or list the index. Live inventory and policies take precedence.",
       inputSchema: { names: z.array(z.string()).optional().describe("Relative file names, e.g. ['discovery.md', 'preview.md']") },
     },
     wrap(async ({ names }: { names?: string[] }) => {
@@ -718,7 +720,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "Build components from a plan",
       description:
-        "Validate and (with dryRun:false) write a nested component plan under a container. Checks: page and parent, allowed children (including what an accordion, tabs or carousel allows as items), dialog fields and options, required fields, policy styles for that container, rich-text allowlist, internal links and page pickers, DAM assets, image alt text, unique HTML ids, 300-component limit. A required field the dialog only shows in some states gives a warning; set a required field to null to leave it empty on purpose. The whole plan is written in ONE request, so it is stored completely or not at all; then it is read back and a receipt is saved. Values are stored as the dialog would store them (including textIsRich for rich text). Fields go inline (title, level, text, image, alt, …) or under 'fields'; a field on a child node is addressed as 'image/fileReference'. Aliases: title→jcr:title, image→fileReference, level→type, panelTitle→cq:panelTitle.",
+        "Preview up to 300 nested components under a container. Validates dialog fields, policies, links, assets and IDs. Set fields inline or under fields. Use slash paths for child properties. Aliases include title→jcr:title, image→fileReference, level→type and panelTitle→cq:panelTitle. Review before aem_apply_plan. Content uses one POST, placement is separate. Check readback and receipt.",
       inputSchema: {
         page: z.string(),
         parent: z.string().describe("Container relative to jcr:content (e.g. 'root/container') or absolute path"),
@@ -736,7 +738,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     {
       title: "Update existing components",
       description:
-        "Change fields or styles on existing components. Each change states the value you expect to find; components whose current value differs are skipped (not overwritten). Multifield rows are compared in order. Each component is re-read and written in one request; composite multifields are replaced in that same request; value null or [] removes. One component failing does not stop the others, and the receipt (before/after values, failures) is always saved.",
+        "Preview field or style changes against expected values. Use null or [] to clear. Multifield order matters. Review before aem_apply_plan. Writes are per component, so check skipped or failed changes and the receipt.",
       inputSchema: {
         page: z.string(),
         changes: z

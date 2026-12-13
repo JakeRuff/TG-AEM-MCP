@@ -577,6 +577,47 @@ test("preview edits stay in isolated captures", { skip: !process.env.AEM_CHROME_
   }
 });
 
+test("style trials verify the section at every width and again before writing", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  const parent = aem.get(C);
+  const title = { "jcr:primaryType": "nt:unstructured", "sling:resourceType": "tg/components/title" };
+  parent.hero = { ...title, id: "hero" };
+  parent.footer = { ...title };
+  const html = (extra = "") => `<style>div{height:40px;background:blue}#ref,.cmp-title--display{background:red}</style>
+    <div id="ref"></div><div id="hero" ${extra}></div><div id="footer" data-path="${C}/footer"></div>`;
+  const start = aem.log.length;
+  try {
+    page.testHtml = html(`data-path="${C}/hero"`);
+    const refs = await call("aem_render", { page: PAGE, selector: "#ref", widths: [800,390], summaryOnly: true });
+    const args = { page: PAGE, section: "root/container/footer", selector: "#hero",
+      width: 800, reference: refs[0].captureId, candidates: [["1001"]] };
+    const apply = () => call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: ["1001"] });
+    assert.match((await call("aem_auto_correct", args)).error, /path does not match/);
+    assert.match((await apply()).error, /preview/);
+
+    // No path in the markup. A unique authored ID can still identify the component.
+    args.section = "root/container/hero";
+    page.testHtml = html();
+    const preview = await call("aem_auto_correct", args);
+    assert.equal(preview.update.results[0].action, "would update");
+    page.testHtml = html(`data-cq-resource-path="${C}/footer"`);
+    assert.match((await apply()).error, /path does not match/);
+
+    delete parent.hero.id;
+    page.testHtml = html(`data-path="${C}/hero"`) + `<script>if (innerWidth > 500) document.querySelector("#hero").dataset.cqResourcePath="${C}/hero"</script>`;
+    args.otherViews = [{ width: 390, reference: refs[1].captureId }];
+    const trial = await call("aem_auto_correct", args);
+    assert.equal(trial.previewOnly, true);
+    assert.deepEqual(trial.unverifiedWidths, [390]);
+    assert.match((await apply()).error, /preview/);
+    assert.ok(aem.log.slice(start).every(r => r.method !== "POST"));
+  } finally {
+    delete page.testHtml;
+    delete parent.hero;
+    delete parent.footer;
+  }
+});
+
 test("Chromium measures responsive sections and trials policy classes before applying", { skip: !process.env.AEM_CHROME_PATH }, async () => {
   const page = aem.get(PAGE);
   const section = "root/container/kicker";
@@ -584,7 +625,7 @@ test("Chromium measures responsive sections and trials policy classes before app
   Object.defineProperty(page, "testHtml", { configurable: true, get() {
     const active = aem.get(C + "/kicker")["cq:styleIds"]?.includes("1001");
     return `<style>body{margin:0}div{height:60px;background:blue}.cmp-title--display,#reference{background:red}
-      @media (max-width: 499px){#reference{background:blue}}</style><div id="reference"></div><div id="hero" class="${active ? "cmp-title--display" : ""}"></div>`;
+      @media (max-width: 499px){#reference{background:blue}}</style><div id="reference"></div><div id="hero" data-cq-resource-path="${C}/kicker" class="${active ? "cmp-title--display" : ""}"></div>`;
   } });
   try {
     const rendered = await client.callTool({ name: "aem_render", arguments: { page: PAGE, selector: "#reference", widths: [800,390,600] } });

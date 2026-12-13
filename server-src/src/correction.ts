@@ -22,7 +22,7 @@ export const MIN_GAIN = 0.0005;
 
 
 export class Correction {
-  private previews = new Map<string, number>();
+  private previews = new Map<string, { expires: number; fingerprints: string[] }>();
 
   constructor(private visual: Visual, private sites: Sites, private policies: PolicyResolver, private builder: Builder) {}
 
@@ -34,6 +34,7 @@ export class Correction {
     const scope = { page, siteRoot: args.siteRoot ?? page };
     if (page !== scope.siteRoot && !page.startsWith(scope.siteRoot + "/")) throw new Error("Page outside siteRoot");
     const crop = args.compareSelector ?? selector;
+    const path = page + "/jcr:content/" + section;
     const detail = await this.sites.describe(page, section);
     const { groups, ids } = detail;
     const options = groups.flatMap(g => g.styles);
@@ -83,8 +84,10 @@ export class Correction {
     });
     // Keep the existing approvedStyles API while binding it to a real preview in this session.
     const key = createHash("sha256").update(JSON.stringify({ scope, section, selector, crop, task, views, detail, candidates })).digest("hex");
-    for (const [k, expires] of this.previews) if (expires <= Date.now()) this.previews.delete(k);
-    if (!dryRun && !this.previews.delete(key)) throw new Error("Missing, stale or expired correction preview. Dry-run these exact inputs first.");
+    for (const [k, pending] of this.previews) if (pending.expires <= Date.now()) this.previews.delete(k);
+    const pending = this.previews.get(key);
+    this.previews.delete(key);
+    if (!dryRun && !pending) throw new Error("Missing, stale or expired correction preview. Dry-run these exact inputs first.");
 
     const measure = (trial: boolean) => this.visual.browser(page, async open => {
       const results = [];
@@ -93,20 +96,32 @@ export class Correction {
         const reference = this.visual.read(view.reference);
         const tab = await open(view.width);
         const capture = async () => {
-          const { data } = await this.visual.capture(tab, crop);
+          const { data } = await this.visual.capture(tab, crop, 1);
           retainedBytes += data.byteLength;
           if (retainedBytes > 96 * 1024 * 1024) throw new Error("Capture budget exceeded. Use smaller sections or fewer candidates.");
           return { data, ...this.visual.difference(reference, PNG.sync.read(Buffer.from(data))) };
         };
         const baseline = await capture();
+        const wrappers = await tab.$$(selector);
+        if (wrappers.length !== 1) throw new Error("Choose a unique component wrapper.");
+        const wrapper = wrappers[0];
+        // Classes alone cannot distinguish two unstyled siblings. Require independent
+        // evidence on the exact wrapper at every width, including on the fresh render.
+        const bound = await wrapper.evaluate((el, crop, path, htmlId) => {
+          if (!document.querySelector(crop)?.contains(el)) throw new Error("The comparison crop must include the component.");
+          const markers = ["data-cq-resource-path", "data-cq-path", "data-resource-path"].map(name => el.getAttribute(name));
+          const generic = el.getAttribute("data-path");
+          if (markers.some(value => value !== null && value !== path) ||
+              (generic?.includes("/jcr:content/") && generic !== path)) throw new Error("Wrapper path does not match the authored section.");
+          if (markers.includes(path)) return true;
+          return !!htmlId && el.id === htmlId && document.querySelectorAll("#" + CSS.escape(htmlId)).length === 1;
+        }, crop, path, detail.htmlId);
+        if (!bound && !dryRun) throw new Error("Cannot verify the wrapper belongs to " + path + " at " + view.width + "px.");
         const attempts = [];
         if (trial) {
-          if ((await tab.$$(selector)).length !== 1) throw new Error("Choose a unique component wrapper.");
-          const inside = await tab.$eval(crop, (el, child) => el.contains(document.querySelector(child)), selector);
-          if (!inside) throw new Error("The comparison crop must include the component.");
-          const original = await tab.$eval(selector, el => el.getAttribute("class") ?? "");
+          const original = await wrapper.evaluate(el => el.getAttribute("class") ?? "");
           for (const candidate of candidates) {
-            await tab.$eval(selector, (el, original, remove, add) => {
+            await wrapper.evaluate((el, original, remove, add) => {
               el.setAttribute("class", original);
               if (!remove.every(c => el.classList.contains(c))) throw new Error("Selector does not match current style classes.");
               el.classList.remove(...remove);
@@ -116,7 +131,7 @@ export class Correction {
           }
         }
         await tab.close();
-        results.push({ width: view.width, baseline, attempts });
+        results.push({ width: view.width, baseline, attempts, bound });
       }
       return results;
     });
@@ -143,10 +158,14 @@ export class Correction {
     });
     const trial = { ...comparisons[0], views: comparisons };
     if (winner < 0) return { ...trial, action: "no improvement", minimumGain: MIN_GAIN };
+    const unverifiedWidths = trials.filter(t => !t.bound).map(t => t.width);
+    if (unverifiedWidths.length) return { ...trial, previewOnly: true, unverifiedWidths,
+      next: "Choose a wrapper with the exact component path or its unique authored HTML ID. No write authorized." };
     if (!dryRun && JSON.stringify(approvedStyles) !== JSON.stringify(selected)) throw new Error("Preview and approve the winning IDs first.");
-    const path = page + "/jcr:content/" + section;
-    const update = await this.builder.update(page, [{ path, styles: { expected: ids, value: selected } }], args);
-    if (dryRun && update.results[0]?.action === "would update") this.previews.set(key, Date.now() + 600_000);
+    const fingerprints: string[] = [];
+    const review = !dryRun && pending ? { expected: pending.fingerprints } : { capture: fingerprints };
+    const update = await this.builder.update(page, [{ path, styles: { expected: ids, value: selected } }], { task, dryRun, review });
+    if (dryRun && update.results[0]?.action === "would update") this.previews.set(key, { fingerprints, expires: Date.now() + 600_000 });
     if (dryRun || update.results[0]?.readback !== "ok") return { ...trial, update };
     try {
       const actualViews = (await measure(false)).map(t => ({ width: t.width, ...report(t.baseline) }));

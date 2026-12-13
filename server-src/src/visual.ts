@@ -184,13 +184,13 @@ export class Visual {
     });
   }
 
-  async capture(tab: Page, selector: string) {
+  async capture(tab: Page, selector: string, metricLimit = 101) {
     const width = tab.viewport()!.width;
     const el = await tab.waitForSelector(selector, { visible: true, timeout: 5000 });
     if (!el) throw new Error("Section missing");
     if ((await tab.$$(selector)).length !== 1) throw new Error("Choose a unique selector.");
     await el.scrollIntoView();
-    const metrics = await el.evaluate(async (root) => {
+    const metrics = await el.evaluate(async (root, limit) => {
       const images = Array.from(root.querySelectorAll("img"));
       if (root instanceof HTMLImageElement) images.unshift(root);
       const visible = images.filter(img => img.getClientRects().length && (img.currentSrc || img.src || img.srcset));
@@ -207,7 +207,7 @@ export class Visual {
         clearTimeout(timer);
       }
       await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-      const nodes = [root, ...Array.from(root.querySelectorAll("*")).slice(0, 100)];
+      const nodes = limit === 1 ? [root] : [root, ...Array.from(root.querySelectorAll("*")).slice(0, limit - 1)];
       return nodes.map(n => {
         const style = getComputedStyle(n);
         const { x, y, width, height } = n.getBoundingClientRect();
@@ -217,7 +217,7 @@ export class Visual {
           margin: style.margin, gap: style.gap, display: style.display, objectFit: style.objectFit,
           overflow: n.scrollWidth > n.clientWidth && n.clientWidth > 0 };
       });
-    });
+    }, metricLimit);
     if (metrics[0].width * metrics[0].height > 16_000_000) throw new Error("Choose a smaller section.");
     const data = await el.screenshot({ type: "png" });
     return { width, metrics, data };

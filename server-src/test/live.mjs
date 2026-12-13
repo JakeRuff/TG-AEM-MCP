@@ -26,10 +26,20 @@ export async function benchmark(client, input) {
     const widths = views.map(v => v.width);
     if (new Set(widths).size !== widths.length) throw new Error("Duplicate viewport");
     if (mcp.page === independent.page && mcp.selector === independent.selector) throw new Error("Choose distinct outputs");
+    async function templateFor(page) {
+      const site = await call("aem_discover_site", { siteRoot, page, widths: [], limit: 1 });
+      // A large discovery result is a chunk envelope. Read just the template instead of fetching every component.
+      const template = site.resultId
+        ? (await call("aem_get_page", { path: page, fields: ["cq:template"] })).values?.["cq:template"]
+        : site.template;
+      if (typeof template !== "string" || !template.trim()) throw new Error("Missing template for " + page);
+      return template;
+    }
+    const template = await templateFor(mcp.page);
+    if (template !== await templateFor(independent.page)) throw new Error("Compare outputs on the same template");
     const references = [];
     for (const view of views) references.push((await call("figma_preview", { url: view.figmaUrl })).captureId);
     async function score({ page, selector, seconds, interventions }) {
-      const { template } = await call("aem_discover_site", { siteRoot, page, widths: [], limit: 1 });
       await call("aem_inventory", { page, includeFields: false, includeStyles: false });
       if (!(await call("aem_check_page", { path: page })).ok) throw new Error("Render failed for " + page);
       const shots = await call("aem_render", { page, selector, widths, summaryOnly: true });
@@ -42,7 +52,6 @@ export async function benchmark(client, input) {
     }
     const a = await score(mcp);
     const b = await score(independent);
-    if (a.template !== b.template) throw new Error("Compare outputs on the same template");
     results.push({ siteRoot, mcp: a, independent: b, delta: {
       seconds: a.seconds - b.seconds, interventions: a.interventions - b.interventions,
       errors: a.scores.map((s,i) => ({ width: s.width, error: s.error - b.scores[i].error })),

@@ -10,7 +10,7 @@ export const policyQuery = {
 // Check all mappings. A component can use different styles in two containers on one page.
 export async function policyGroups(policies: PolicyResolver, page: string, component: string) {
   policies.clear();
-  const context = await policies.pageContext(page);
+  const context = await policies.pageContext(page, 0);
   const type = component.replace(/^\/(apps|libs)\//, "");
   const mappings = await policies.mappingsFor(context, type);
   const containers = [];
