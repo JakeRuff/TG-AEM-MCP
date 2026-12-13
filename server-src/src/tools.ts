@@ -248,7 +248,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     description: "Resolve styles for a component below jcr:content. Add a selector for computed browser styles.",
     inputSchema: { ...section, selector: z.string().optional(), width: shot.width },
   }, wrap(async ({ page, section, selector, width }: { page: string; section: string; selector?: string; width: number }) => {
-    const detail = await sites.describe(page, section);
+    const detail = await sites.describe(await policies.pageContext(page), section);
     if (!selector) return detail;
     const { metrics } = await visual.browser(page, async open => visual.capture(await open(width), selector));
     return { ...detail, metrics };

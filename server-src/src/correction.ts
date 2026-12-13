@@ -35,7 +35,8 @@ export class Correction {
     if (page !== scope.siteRoot && !page.startsWith(scope.siteRoot + "/")) throw new Error("Page outside siteRoot");
     const crop = args.compareSelector ?? selector;
     const path = page + "/jcr:content/" + section;
-    const detail = await this.sites.describe(page, section);
+    const ctx = await this.policies.pageContext(page);
+    const detail = await this.sites.describe(ctx, section);
     const { groups, ids } = detail;
     const options = groups.flatMap(g => g.styles);
     const classes = (selected: string[]) => selected.flatMap(id => {
@@ -45,7 +46,7 @@ export class Correction {
     });
     const current = classes(ids);
     const suggest = async () => {
-      const previous = await this.sites.priorStyles(scope, detail.type);
+      const previous = await this.sites.priorStyles(ctx, scope.siteRoot, detail.type);
       const choices = new Map<string, string[]>();
       const add = (proposal: string[]) => {
         const resolved = this.policies.resolveStyles(groups, proposal);

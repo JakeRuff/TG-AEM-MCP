@@ -60,8 +60,7 @@ export class Sites {
   constructor(private client: AemClient, private policies: PolicyResolver, private registry: ComponentRegistry,
     private builder: Builder, private directory: string, private visual: Visual) {}
 
-  async describe(page: string, section: string) {
-    const ctx = await this.policies.pageContext(page);
+  async describe(ctx: PageContext, section: string) {
     const node = getDeep(ctx.content, section) as any;
     const type = node?.["sling:resourceType"];
     if (!type) throw new Error("Choose a component relative to jcr:content.");
@@ -75,6 +74,10 @@ export class Sites {
     if (page !== siteRoot && !page.startsWith(siteRoot + "/")) throw new Error("Page outside siteRoot");
     this.policies.clear();
     const ctx = await this.policies.pageContext(page, depth);
+    return this.profileFor(ctx, siteRoot);
+  }
+
+  private async profileFor(ctx: PageContext, siteRoot: string) {
     const mappings: Record<string, unknown> = Object.create(null);
     if (ctx.editable) {
       const template = await this.policies.trees(ctx.template!);
@@ -194,8 +197,8 @@ export class Sites {
     renameSync(tmp, join(dir, profileId + ".json"));
   }
 
-  async priorStyles(scope: Scope, type: string) {
-    const { profileId } = await this.profile(scope, 0);
+  async priorStyles(ctx: PageContext, siteRoot: string, type: string) {
+    const { profileId } = await this.profileFor(ctx, siteRoot);
     return this.read(profileId).filter(p => p.type === type && p.verifiedGain)
       .sort((a,b) => b.verifiedGain! - a.verifiedGain!).slice(0, 4).map(p => p.styles);
   }

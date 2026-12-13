@@ -698,16 +698,32 @@ test("Chromium measures responsive sections and trials policy classes before app
     const args = { ...scope, section, selector, compareSelector: "#frame", width: 800, reference };
     const unreviewed = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: ["1001"] });
     assert.match(unreviewed.error, /preview/);
+    const start = aem.log.length;
     const guarded = await call("aem_auto_correct", { ...args, otherViews: [{ width: 390, reference: reports[1].captureId }] });
     assert.equal(guarded.action, "no improvement", JSON.stringify(guarded));
     assert.equal(guarded.views[1].baseline.error, 0);
+    // Resolve the section and learned styles from the same page and template reads.
+    const reads = aem.log.slice(start).map(r => r.path);
+    assert.deepEqual(reads.filter(p => p.startsWith(PAGE + "/jcr:content.")), [PAGE + "/jcr:content.infinity.json"]);
+    assert.equal(reads.filter(p => p === "/bin/querybuilder.json").length, 1);
+    assert.equal(reads.filter(p => p.endsWith("/policy_title.infinity.json")).length, 1);
     args.otherViews = [{ width: 600, reference: reports[2].captureId }];
     const preview = await call("aem_auto_correct", args);
     assert.equal(preview.best?.error, 0, JSON.stringify(preview));
     assert.deepEqual(preview.best.ids, ["1001"]); // Adding Brand would look identical.
     assert.ok(preview.baseline.error > 0);
     assert.equal(aem.get(C + "/kicker")["cq:styleIds"], undefined);
-    const applied = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
+    const apply = () => call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
+    const display = aem.get("/conf/tg/settings/wcm/policies/tg/components/title/policy_title/cq:styleGroups/item0/cq:styles/item0");
+    const original = display["cq:styleClasses"];
+    try {
+      display["cq:styleClasses"] = "changed-after-review";
+      assert.match((await apply()).error, /preview/);
+      assert.ok(aem.log.slice(start).every(r => r.method !== "POST"));
+    } finally {
+      display["cq:styleClasses"] = original;
+    }
+    const applied = await apply();
     assert.equal(applied.improved, true, JSON.stringify(applied));
     assert.deepEqual(aem.get(C + "/kicker")["cq:styleIds"], ["1001"]);
     assert.ok(applied.learnedProfile, JSON.stringify(applied));
@@ -715,8 +731,7 @@ test("Chromium measures responsive sections and trials policy classes before app
     assert.equal(learnedMatch.matches[0].visualError, 0);
     assert.ok(learnedMatch.matches[0].verifiedGain > 0);
     assert.deepEqual(applied.actualViews.map(v => v.error), [0, 0]);
-    const replay = await call("aem_auto_correct", { ...args, dryRun: false, approvedStyles: preview.best.ids });
-    assert.match(replay.error, /preview/);
+    assert.match((await apply()).error, /preview/);
     const detail = await call("aem_inspect_styles", { page: PAGE, section, selector, width: 800 });
     assert.equal(detail.metrics[0].background, "rgb(255, 0, 0)");
     assert.equal((await call("aem_compare_visual", { reference, actual: applied.actual.captureId })).error, 0);
