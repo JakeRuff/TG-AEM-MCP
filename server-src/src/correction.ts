@@ -35,8 +35,7 @@ export class Correction {
     if (page !== scope.siteRoot && !page.startsWith(scope.siteRoot + "/")) throw new Error("Page outside siteRoot");
     const crop = args.compareSelector ?? selector;
     const path = page + "/jcr:content/" + section;
-    const ctx = await this.policies.pageContext(page);
-    const detail = await this.sites.describe(ctx, section);
+    const { ctx, detail } = await this.sites.describe(page, section);
     const { groups, ids } = detail;
     const options = groups.flatMap(g => g.styles);
     const classes = (selected: string[]) => selected.flatMap(id => {

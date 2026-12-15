@@ -122,7 +122,9 @@ export class AemClient {
     if (--budget.left < 0) {
       throw new AemError(`${path} is too large to read in one call (more than ${MAX_TREE_REQUESTS} requests). Read a sub-path instead.`);
     }
-    const res = await this.request(`${path}.${selector}.json`);
+    // Sling defaults to depth zero. An explicit .0 can resolve to a literal sibling instead.
+    const url = selector === "0" ? `${path}.json` : `${path}.${selector}.json`;
+    const res = await this.request(url);
     const text = await res.text();
     if (res.status === 404) throw new AemError(`Not found on ${this.label}: ${path}`, 404);
     if (res.status === 300) {
@@ -135,11 +137,11 @@ export class AemClient {
       }
       return { allowed };
     }
-    if (!res.ok) throw new AemError(`GET ${path}.${selector}.json failed (HTTP ${res.status})`, res.status, text.slice(0, 500));
+    if (!res.ok) throw new AemError(`GET ${url} failed (HTTP ${res.status})`, res.status, text.slice(0, 500));
     try {
       return { json: JSON.parse(text) };
     } catch {
-      throw new AemError(`GET ${path}.${selector}.json did not return JSON`, res.status, text.slice(0, 300));
+      throw new AemError(`GET ${url} did not return JSON`, res.status, text.slice(0, 300));
     }
   }
 

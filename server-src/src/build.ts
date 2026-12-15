@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { AemClient, AemError } from "./aem.js";
 import { ComponentRegistry } from "./dialog.js";
 import { type PageContext, PolicyResolver } from "./policy.js";
-import { BuildPlan, Compiled, PlanCompiler, checkSwatches, checkReferences, convertField, getDeep, newSink } from "./plan.js";
+import { BuildPlan, Compiled, PlanCompiler, checkSwatches, checkReferences, collectIds, convertField, getDeep, newSink, reserveHtmlId } from "./plan.js";
 import { trimJcr } from "./jcr.js";
 
 export interface Receipt {
@@ -126,6 +126,9 @@ const newId = () => `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomU
 
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
+// One fingerprint per write unit: a whole build, or each component update.
+type Review = { capture: string[] } | { expected: readonly string[] };
+
 export class Builder {
   private compiler: PlanCompiler;
 
@@ -184,10 +187,15 @@ export class Builder {
     return file;
   }
 
-  async build(plan: BuildPlan, opts: { dryRun: boolean; task: string; fingerprint?: string; onPending?: (id: string) => void }) {
+  async build(plan: BuildPlan, opts: { dryRun: boolean; task: string; review?: Review; onPending?: (id: string) => void }) {
     const compiled = await this.compiler.compile(plan);
-    if (opts.fingerprint && opts.fingerprint !== digest([plan, compiled.nodes])) {
-      compiled.errors.push("Compiled output changed since preview. Review a new plan for the remaining pages.");
+    if (opts.review) {
+      // JCR stores only IDs. Include selected classes in plan order, even for nested components.
+      const fingerprint = digest([plan, compiled.nodes, ...compiled.styleClasses]);
+      if ("capture" in opts.review) opts.review.capture[0] = fingerprint;
+      else if (opts.review.expected[0] !== fingerprint) {
+        compiled.errors.push("Compiled output or selected style classes changed since preview. Review a fresh dry run.");
+      }
     }
     for (const n of compiled.nodes) {
       try {
@@ -342,14 +350,16 @@ export class Builder {
   async update(
     page: string,
     changes: { path: string; set?: Record<string, { expected: unknown; value: unknown }>; styles?: { expected: string[]; value: string[] } }[],
-    opts: { dryRun: boolean; task: string; review?: { capture: string[] } | { expected: readonly string[] } }
+    opts: { dryRun: boolean; task: string; review?: Review }
   ) {
     const total = changes.reduce((n, c) => n + Object.keys(c.set ?? {}).length + (c.styles ? 1 : 0), 0);
     if (total > this.limits.updateChanges) throw new AemError(`Update has ${total} changes; the limit is ${this.limits.updateChanges}.`);
     if (!opts.dryRun) this.assertCanRecord(opts.task);
-    // Policy resolution needs only the template. Load sibling controls lazily for form rules.
-    const ctx = await this.policies.pageContext(page, 0);
-    let formPage: PageContext | undefined;
+    // Only assigning IDs needs a page-wide uniqueness check. Form rules can reuse that read.
+    const assigningIds = changes.some(({ set }) => set?.id?.value != null && set.id.value !== "");
+    const ctx = await this.policies.pageContext(page, assigningIds ? "infinity" : 0);
+    const ids = collectIds(ctx.content);
+    let formPage: PageContext | undefined = assigningIds ? ctx : undefined;
     const results: any[] = [];
     const receipt = this.newReceipt("update", opts.task, ctx.page);
     receipt.updates = [];
@@ -379,6 +389,7 @@ export class Builder {
         const checks: ((actual: any) => string | undefined)[] = []; // readback, one per change
         const pairs: [string, string][] = [];
         const stale: string[] = [];
+        let nextId: unknown;
 
         for (const [prop, { expected, value }] of edits) {
           const schema = fields.find((f) => f.property === prop);
@@ -402,6 +413,7 @@ export class Builder {
             if (!sameValue(convertField(schema, prop, expected, newSink(), ch.path), cur)) stale.push(prop);
             const v = convertField(schema, prop, value, sink, ch.path);
             const stored = v === "" || v === undefined ? null : v;
+            if (prop === "id") nextId = stored;
             pushValue(pairs, `./${prop}`, stored);
             if (schema?.rich && stored) pairs.push(["./textIsRich", "true"]);
             checks.push((actual) => {
@@ -441,6 +453,8 @@ export class Builder {
         }
         await checkReferences(this.aem, sink);
 
+        // A prior component's write might fail, so keep its original ID reserved too.
+        if (nextId != null && !stale.length && !sink.errors.length) reserveHtmlId(ids, nextId, ch.path, sink.errors, current.id);
         if (sink.errors.length) {
           results.push({ path: ch.path, action: "refused", errors: sink.errors, warnings: sink.warnings });
           continue;

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { AemClient } from "./aem.js";
-import { Builder, digest, compareTree, sameTree } from "./build.js";
+import { Builder, compareTree, sameTree } from "./build.js";
 import { trimJcr } from "./jcr.js";
 import { BuildPlan } from "./plan.js";
 import { PolicyResolver } from "./policy.js";
@@ -22,11 +22,12 @@ export class Batch {
     const job: Job = { target: this.client.cfg.url, task, entries: [] };
     const pages = [];
     for (const plan of plans) {
-      const preview = await this.builder.build(plan, { task, dryRun: true });
+      const capture: string[] = [];
+      const preview = await this.builder.build(plan, { task, dryRun: true, review: { capture } });
       if (!("valid" in preview)) throw new Error("Expected build preview.");
       const { tree, next, ...summary } = preview;
       pages.push(summary);
-      job.entries.push({ plan, fingerprint: digest([plan, tree]) });
+      job.entries.push({ plan, fingerprint: capture[0] });
     }
     if (pages.some(p => !p.valid)) return { valid: false, pages };
     const jobId = randomUUID();
@@ -42,7 +43,7 @@ export class Batch {
     const job: Job = JSON.parse(readFileSync(join(folder, "job.json"), "utf8"));
     if (job.target !== this.client.cfg.url) throw new Error("Job belongs to a different AEM instance.");
     const pages = [];
-    this.policies.clear();
+    if (dryRun) this.policies.clear();
     for (const [index, { plan, fingerprint }] of job.entries.entries()) {
       const marker = join(folder, String(index));
       const page = plan.page;
@@ -65,8 +66,10 @@ export class Batch {
           pages.push({ page, action: "verified", receiptId: id });
           continue;
         }
+        // Each pending page is a separate write. Its shared policy may have changed mid-job.
+        if (!dryRun) this.policies.clear();
         const result = await this.builder.build(plan, {
-          task: job.task, dryRun, fingerprint,
+          task: job.task, dryRun, review: { expected: [fingerprint] },
           // Exclusive reservation before the POST prevents duplicate submissions across processes.
           onPending: id => writeFileSync(marker, id, { flag: "wx", mode: 0o600 }),
         });

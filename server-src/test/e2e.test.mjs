@@ -715,7 +715,8 @@ test("Chromium measures responsive sections and trials policy classes before app
     assert.equal(guarded.views[1].baseline.error, 0);
     // Resolve the section and learned styles from the same page and template reads.
     const reads = aem.log.slice(start).map(r => r.path);
-    assert.deepEqual(reads.filter(p => p.startsWith(PAGE + "/jcr:content.")), [PAGE + "/jcr:content.infinity.json"]);
+    assert.deepEqual(reads.filter(p => p.startsWith(PAGE + "/jcr:content")).sort(),
+      [PAGE + "/jcr:content.json", C + "/kicker.json"]);
     assert.equal(reads.filter(p => p === "/bin/querybuilder.json").length, 1);
     assert.equal(reads.filter(p => p.endsWith("/policy_title.infinity.json")).length, 1);
     args.otherViews = [{ width: 600, reference: reports[2].captureId }];

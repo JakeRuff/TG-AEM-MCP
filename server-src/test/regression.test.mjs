@@ -297,6 +297,45 @@ test("ids must be unique on the page; template and position are checked before w
   assert.match(pos.errors.join("\n"), /"nothing_here", which is not a child/);
 });
 
+test("updates check HTML IDs across the page and pending edits, including at apply", async () => {
+  await write("root/container/container", [
+    { type: "title", name: "id_a", title: "A", id: "purchase-title" },
+    { type: "title", name: "id_b", title: "B" },
+    { type: "title", name: "id_c", title: "C" },
+  ]);
+  const a = MAIN + "/id_a", b = MAIN + "/id_b";
+  const edit = (path, expected, value) => ({ path, set: { id: { expected, value } } });
+  const update = (changes, dryRun = true) => call("aem_update", { page: PAGE, task: TASK, changes, dryRun });
+  const start = aem.log.length;
+  const invalid = await update([edit(b, null, "purchase-title"), edit(a, "purchase-title", "bad id")], false);
+  assert.deepEqual(invalid.results.map(r => r.action), ["refused", "refused"]);
+  assert.match(invalid.results[0].errors.join(" "), /already used/);
+  assert.match(invalid.results[1].errors.join(" "), /may not contain spaces/);
+  const conflict = await update([edit(a, "purchase-title", "shared"), edit(b, null, "shared")]);
+  assert.equal(conflict.previewId, undefined);
+  assert.match(conflict.results[1].errors.join(" "), /already used/);
+
+  const pending = await update([
+    { path: a, set: { "jcr:title": { expected: "A", value: "New" } } },
+    edit(b, null, "review-title"),
+  ]);
+  assert.ok(pending.previewId);
+  aem.get(MAIN + "/id_c").id = "review-title"; // a different component claimed it after preview
+  const blocked = await call("aem_apply_plan", { task: TASK, previewId: pending.previewId, dryRun: false });
+  assert.equal(blocked.applied, false);
+  assert.match(blocked.results[1].errors.join(" "), /already used/);
+  assert.equal(aem.log.slice(start).some(r => r.method === "POST"), false);
+
+  const valid = await update([edit(a, "purchase-title", "purchase-title"), edit(b, null, "new-title")], false);
+  assert.deepEqual(valid.results.map(r => r.readback), ["ok", "ok"]);
+  aem.get(MAIN + "/id_c").id = "purchase-title"; // a legacy duplicate can still be removed
+  const duplicate = await update([edit(a, "purchase-title", "purchase-title")]);
+  assert.match(duplicate.results[0].errors.join(" "), /already used/);
+  const cleared = await update([edit(a, "purchase-title", null)], false);
+  assert.equal(cleared.results[0].readback, "ok");
+  assert.equal(aem.get(a).id, undefined);
+});
+
 test("asset search reads QueryBuilder's nested hits", async () => {
   const r = await call("aem_find_assets", { roots: ["/content/dam/wknd-shared"] });
   assert.deepEqual(r[0], { path: ASSET, format: "image/jpeg", width: 1600, height: 900 });
@@ -493,6 +532,39 @@ test("two forms can use the same control name without sharing their answer lists
   assert.match(errors.join(" "), /left: dataDropdown/);
 });
 
+test("style inspection reads just the component and page metadata unless an authored ID needs verification", async () => {
+  const container = "root/container/container";
+  const section = container + "/teaser_2";
+  const parent = aem.get(BIG_PAGE + "/jcr:content/" + container);
+  const { teaser_2: teaser, teaser_149: other } = parent;
+  const cold = await connect();
+  const inspect = (page = BIG_PAGE) => callOn(cold, "aem_inspect_styles", { page, section });
+  try {
+    teaser["cq:styleIds"] = ["1555539443529"];
+    parent["teaser_2.0"] = other; // A literal sibling must not shadow a depth-zero read.
+    const start = aem.log.length;
+    const detail = await inspect();
+    assert.equal(detail.type, "wknd/components/teaser");
+    assert.deepEqual(detail.styles, ["Style / Featured"]);
+    assert.equal(detail.htmlId, undefined);
+    assert.ok(aem.log.length - start <= 5, "two shallow reads plus template, mappings and policy");
+    const warm = aem.log.length;
+    assert.deepEqual(await inspect(BIG_PAGE + ".html"), detail);
+    assert.equal(aem.log.length - warm, 2);
+
+    teaser.id = "featured";
+    assert.deepEqual(await inspect(), { ...detail, htmlId: "featured" });
+    other.id = teaser.id;
+    assert.deepEqual(await inspect(), detail, "a duplicate elsewhere on the page cannot identify the component");
+  } finally {
+    delete teaser["cq:styleIds"];
+    delete parent["teaser_2.0"];
+    delete teaser.id;
+    delete other.id;
+    await cold.close();
+  }
+});
+
 test("compact discovery, exact subtree and field reads, inventory refresh and detail fallback", async () => {
   const page = await call("aem_get_page", { path: BIG_PAGE });
   assert.equal(page.content, undefined);
@@ -586,6 +658,60 @@ test("style-only updates require the deployed component and policy but skip dial
     delete aem.faults.failedPath;
     aem.get(MAIN).title = original;
     await cold.close();
+  }
+});
+
+test("reviewed builds bind selected style classes, including nested components and batch plans", async () => {
+  const styles = aem.get("/conf/wknd/settings/wcm/policies/wknd/components/title/policy_349626543823562/cq:styleGroups/item0/cq:styles");
+  const original = structuredClone(styles);
+  const title = { type: "title", title: "Styled", styles: ["Underline"] };
+  const plan = { page: PAGE, parent: "root/container/container", components: [title] };
+  const preview = () => call("aem_build", { ...plan, task: TASK,
+    components: [{ type: "container", name: "review_box", children: [title] }] });
+  const apply = previewId => call("aem_apply_plan", { task: TASK, previewId, dryRun: false });
+  try {
+    const nested = await preview();
+    const batch = await call("aem_build_pages", { task: TASK, plans: [plan] });
+    assert.ok(nested.previewId, JSON.stringify(nested));
+    assert.ok(batch.jobId, JSON.stringify(batch));
+    const start = aem.log.length;
+    styles.item0["cq:styleClasses"] = "cmp-title--alternate";
+    assert.match((await apply(nested.previewId)).error, /changed since preview/);
+    const blocked = await call("aem_build_pages", { jobId: batch.jobId, dryRun: false });
+    assert.match(blocked.pages[0].error, /changed since preview/);
+    assert.ok(aem.log.slice(start).every(r => r.method !== "POST"));
+
+    const fresh = await preview();
+    styles.item1["cq:styleClasses"] = "cmp-title--unrelated";
+    assert.equal((await apply(fresh.previewId)).readback.ok, true);
+    assert.deepEqual(aem.get(MAIN + "/review_box/title")["cq:styleIds"], [styles.item0["cq:styleId"]]);
+  } finally {
+    Object.assign(styles, original);
+  }
+});
+
+test("batch rechecks a shared style when moving to the next page", async () => {
+  const group = aem.get("/conf/wknd/settings/wcm/policies/wknd/components/title/policy_349626543823562/cq:styleGroups/item0/cq:styles");
+  const original = group.item0;
+  const pages = aem.get("/content/wknd/us/en");
+  pages.second = structuredClone(aem.get(PAGE));
+  const plans = [PAGE, "/content/wknd/us/en/second"].map(page => ({ page, parent: "root/container/container",
+    components: [{ type: "title", name: "order_heading", title: "Review", styles: ["Underline"] }] }));
+  try {
+    const preview = await call("aem_build_pages", { task: TASK, plans });
+    assert.ok(preview.jobId, JSON.stringify(preview));
+    group.item0 = { ...original, get ["cq:styleClasses"]() {
+      return aem.get(MAIN + "/order_heading") ? "changed-after-first-write" : original["cq:styleClasses"];
+    } };
+    const mark = aem.log.length;
+    const applied = await call("aem_build_pages", { jobId: preview.jobId, dryRun: false });
+    assert.deepEqual(applied.pages.map(p => p.action), ["written", "blocked"]);
+    assert.match(applied.pages[1].error, /changed since preview/);
+    assert.equal(aem.log.slice(mark).filter(r => r.method === "POST").length, 1);
+  } finally {
+    group.item0 = original;
+    delete pages.second;
+    delete aem.get(MAIN).order_heading;
   }
 });
 

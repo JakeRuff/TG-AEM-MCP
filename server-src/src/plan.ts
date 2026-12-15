@@ -30,6 +30,7 @@ export interface Compiled {
   parentPath: string;
   parentRel: string;
   nodes: { name: string; tree: any }[];
+  styleClasses: string[][];
   errors: string[];
   warnings: string[];
   count: number;
@@ -47,6 +48,7 @@ export interface Sink {
 }
 
 export const newSink = (): Sink => ({ conditions: [], errors: [], warnings: [], links: [], assets: [], fragments: [], spanClasses: [] });
+type BuildSink = Sink & Pick<Compiled, "count" | "styleClasses">;
 
 const RESERVED = new Set(["type", "name", "styles", "children", "fields"]);
 const SYSTEM_PROPS = new Set(["id", "cq:panelTitle"]);
@@ -192,13 +194,20 @@ function fieldEntries(pc: PlanComponent): [string, unknown][] {
   return out;
 }
 
-/** All authored HTML ids on a page. */
-function collectIds(node: any, acc = new Set<string>()): Set<string> {
+/** Count every owner so keeping one's own ID only passes when it is unique. */
+export function collectIds(node: any, acc = new Map<string, number>()): Map<string, number> {
   if (node && typeof node === "object" && !Array.isArray(node)) {
-    if (typeof node.id === "string" && node.id) acc.add(node.id);
+    if (typeof node.id === "string" && node.id) acc.set(node.id, (acc.get(node.id) ?? 0) + 1);
     for (const v of Object.values(node)) collectIds(v, acc);
   }
   return acc;
+}
+
+export function reserveHtmlId(ids: Map<string, number>, id: unknown, label: string, errors: string[], current?: unknown) {
+  if (typeof id !== "string") errors.push(`${label}: id must be a string.`);
+  else if (!/^\S+$/.test(id)) errors.push(`${label}: id "${id}" may not contain spaces.`);
+  else if ((ids.get(id) ?? 0) > (id === current ? 1 : 0)) errors.push(`${label}: id "${id}" is already used on this page.`);
+  else ids.set(id, 1);
 }
 
 export class PlanCompiler {
@@ -210,7 +219,7 @@ export class PlanCompiler {
   }
 
   async compile(plan: BuildPlan): Promise<Compiled> {
-    const sink = newSink();
+    const sink: BuildSink = { ...newSink(), count: 0, styleClasses: [] };
     const { errors, warnings } = sink;
     const ctx = await this.policies.pageContext(plan.page);
     if (plan.template && plan.template !== ctx.template) errors.push(`Page uses template ${ctx.template ?? "(none)"}, but the plan was written for ${plan.template}.`);
@@ -254,17 +263,16 @@ export class PlanCompiler {
         warnings.push(`Shared policy proposal for ${policy.path}: preserve ${JSON.stringify(current)} and add ${deployed.path} to components. Review all affected templates and obtain explicit policy approval first.`);
       }
     }
-    const count = { n: 0 };
     const ids = collectIds(ctx.content);
     const names = new Set(existing);
     const nodes: { name: string; tree: any }[] = [];
     for (const [i, pc] of plan.components.entries()) {
       const where = `components[${i}]`;
       if (parentIsPanel) await this.checkPanelItem(pc, allowed, where, errors);
-      const r = await this.compileOne(pc, ctx, allowed, parentRel, names, where, sink, count, ids);
+      const r = await this.compileOne(pc, ctx, allowed, parentRel, names, where, sink, ids);
       if (r) nodes.push(r);
     }
-    if (count.n > this.limit) errors.push(`Plan has ${count.n} components; the limit is ${this.limit}. Split it.`);
+    if (sink.count > this.limit) errors.push(`Plan has ${sink.count} components; the limit is ${this.limit}. Split it.`);
     checkConditions(sink.conditions, [formScope(ctx.content, parentRel), ...nodes.map(n => n.tree)], errors);
     await checkReferences(this.aem, sink);
 
@@ -275,7 +283,8 @@ export class PlanCompiler {
       nodes,
       errors,
       warnings,
-      count: count.n,
+      count: sink.count,
+      styleClasses: sink.styleClasses,
       parentSnapshot: { children: existing, lastModified: parentNode ? (await this.aem.getJson(parentPath, 0))["jcr:lastModified"] : undefined },
     };
   }
@@ -314,9 +323,9 @@ export class PlanCompiler {
     return undefined;
   }
 
-  private async compileOne(pc: PlanComponent, ctx: PageContext, allowed: string[] | null, parentRel: string, siblings: Set<string>, where: string, sink: Sink, count: { n: number }, ids: Set<string>): Promise<{ name: string; tree: any } | null> {
+  private async compileOne(pc: PlanComponent, ctx: PageContext, allowed: string[] | null, parentRel: string, siblings: Set<string>, where: string, sink: BuildSink, ids: Map<string, number>): Promise<{ name: string; tree: any } | null> {
     const { errors, warnings } = sink;
-    count.n++;
+    sink.count++;
     if (!pc || typeof pc.type !== "string") {
       errors.push(`${where}: every component needs a "type".`);
       return null;
@@ -392,13 +401,7 @@ export class PlanCompiler {
       else errors.push(`${label}: required field ${f.property} is missing (set it, or set it to null to leave it empty on purpose).`);
     }
 
-    // HTML id: valid and unique on the page
-    if (tree.id !== undefined) {
-      const id = String(tree.id);
-      if (!/^\S+$/.test(id)) errors.push(`${label}: id "${id}" may not contain spaces.`);
-      else if (ids.has(id)) errors.push(`${label}: id "${id}" is already used on this page.`);
-      ids.add(id);
-    }
+    if (tree.id !== undefined) reserveHtmlId(ids, tree.id, label, errors);
 
     // styles
     const policy = await this.policies.policyFor(ctx, rel, rt);
@@ -406,8 +409,9 @@ export class PlanCompiler {
     if (pc.styles?.length) {
       if (!policy) errors.push(`${label}: styles requested but the template maps no policy for ${rt} here.`);
       else {
-        const { ids: styleIds, errors: se } = this.policies.resolveStyles(this.policies.styleGroups(policy.node), pc.styles);
+        const { ids: styleIds, classes, errors: se } = this.policies.resolveStyles(this.policies.styleGroups(policy.node), pc.styles);
         se.forEach((e) => errors.push(`${label}: ${e}`));
+        sink.styleClasses.push(classes);
         if (styleIds.length) tree["cq:styleIds"] = styleIds;
       }
     }
@@ -429,7 +433,7 @@ export class PlanCompiler {
         for (const [i, child] of pc.children.entries()) {
           const cw = `${where}.children[${i}]`;
           if (isPanel) await this.checkPanelItem(child, childAllowed, cw, errors);
-          const r = await this.compileOne(child, ctx, childAllowed, rel, childNames, cw, sink, count, ids);
+          const r = await this.compileOne(child, ctx, childAllowed, rel, childNames, cw, sink, ids);
           if (r) tree[r.name] = r.tree;
         }
       }
