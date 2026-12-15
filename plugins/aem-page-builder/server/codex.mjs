@@ -7,7 +7,7 @@ import { lstatSync, readFileSync } from "node:fs";
 const file = join(homedir(), ".aem-mcp", "codex.json");
 const strings = ["AEM_URL", "AEM_USER", "AEM_PASSWORD", "AEM_COOKIE", "AEM_TOKEN",
   "AEM_ALLOWED_ROOTS", "AEM_NODE_ROOTS", "AEM_READ_CONCURRENCY", "AEM_SOURCE_URL", "AEM_SOURCE_USER",
-  "AEM_SOURCE_PASSWORD", "AEM_SOURCE_COOKIE", "AEM_SOURCE_TOKEN", "FIGMA_TOKEN"];
+  "AEM_SOURCE_PASSWORD", "AEM_SOURCE_COOKIE", "AEM_SOURCE_TOKEN"];
 const flags = ["AEM_ALLOW_UPLOADS", "AEM_ALLOW_PUBLISH"];
 
 function profile() {
@@ -20,6 +20,8 @@ function profile() {
   try { data = JSON.parse(readFileSync(file, "utf8")); }
   catch { throw Error("Cannot read valid JSON"); }
   if (!data || typeof data !== "object" || Array.isArray(data)) throw Error("Expected a settings object");
+  // Profiles created before rc.8 may still carry this retired setting.
+  delete data.FIGMA_TOKEN;
   for (const [key, value] of Object.entries(data)) {
     if (strings.includes(key) ? typeof value !== "string" : !flags.includes(key) || typeof value !== "boolean")
       throw Error("Unknown setting or incorrect type. Use JSON booleans for permissions.");

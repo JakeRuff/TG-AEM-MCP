@@ -44,17 +44,21 @@ Edit the file locally. This example is read-only.
 
 Use HTTPS or local HTTP. For SSO replace both basic auth fields with `AEM_COOKIE` containing your login-token cookie. Secrets in this file are plaintext. Restrict access to your account, including on Windows. Keep it out of workspaces and chat.
 
-Optional settings include `AEM_ALLOWED_ROOTS` and `AEM_NODE_ROOTS` as comma-separated paths, `AEM_ALLOW_UPLOADS` and `AEM_ALLOW_PUBLISH` as JSON booleans, `FIGMA_TOKEN` and `AEM_SOURCE_URL` with source credentials. The Codex adapter ignores inherited author credentials and write permissions. Restart Codex after changes and ask it to run `aem_info` to check the target and access.
+Optional settings include `AEM_ALLOWED_ROOTS` and `AEM_NODE_ROOTS` as comma-separated paths, `AEM_ALLOW_UPLOADS` and `AEM_ALLOW_PUBLISH` as JSON booleans, and `AEM_SOURCE_URL` with source credentials. The Codex adapter ignores inherited author credentials and write permissions. Restart Codex after changes and ask it to run `aem_info` to check the target and access.
 
 ## Shared behavior
 
-Try “Inspect the hero on /content/example/en/home. Show a tighter version at 1440 and 390 pixels without saving.” Replace the example with a page you can read. Chrome or Chromium is needed for visual checks. The Figma token and second author are optional.
+Try “Inspect the hero on /content/example/en/home. Show a tighter version at 1440 and 390 pixels without saving.” Replace the example with a page you can read. Chrome or Chromium is needed for visual checks. The second author is optional. Figma designs are read through the Figma MCP server, which you connect separately (see below).
 
 For changes, set writable paths narrowly. Direct node paths separately allow property edits on existing nodes, including shared policies. Review the dry run and verify readback and the rendered page. Publishing requires a separate request.
 
 By default each build checks up to four assets, links or saved components at once. On a busy author, set **Concurrent build reads** in Claude or `"AEM_READ_CONCURRENCY": "1"` in the private Codex profile for serial checks. Use a string from `"1"` to `"4"` and restart the server. This setting does not change write order or permissions.
 
 The server stores evidence and saved work under `CLAUDE_PLUGIN_DATA/tasks` in Claude or `PLUGIN_DATA/tasks` in Codex when available, otherwise `~/.aem-mcp/tasks`. Check the actual folder with `aem_info`. Protect it like author content. Standalone MCP and Claude can override the folder with `AEM_TASK_DIR`.
+
+## Figma
+
+This plugin does not read Figma itself. Connect the Zurich Figma MCP server (`figma-gateway`) once per host with the `/setup-figma-mcp` command, and authenticate it in `/mcp`. Agents then read frames with its `get_metadata`, `get_design_context`, `get_variable_defs` and `get_screenshot` tools. `aem_import_reference` turns a downloaded screenshot PNG into a capture ID for `aem_compare_visual`, `aem_auto_correct` and `aem_find_similar`. In Codex add the same Figma MCP server to its own MCP settings. The guide `design.md` describes the full read-and-compare workflow.
 
 ## Choosing a workflow
 

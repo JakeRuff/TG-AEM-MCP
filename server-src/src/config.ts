@@ -21,7 +21,6 @@ export interface Config {
   nodeRoots: string[];
   allowUploads: boolean;
   allowPublish: boolean;
-  figmaToken?: string;
   /** Where receipts and task evidence are written. */
   taskDir: string;
   /** Optional directory of markdown recipes exposed to agents. */
@@ -71,7 +70,6 @@ export function loadConfig(): Config {
     nodeRoots: (env("AEM_NODE_ROOTS") ?? "").split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean),
     allowUploads: bool("AEM_ALLOW_UPLOADS", false),
     allowPublish: bool("AEM_ALLOW_PUBLISH", false),
-    figmaToken: env("FIGMA_TOKEN"),
     taskDir: resolve(env("AEM_TASK_DIR") ?? join(env("CLAUDE_PLUGIN_DATA") ?? join(homedir(), ".aem-mcp"), "tasks")),
     recipesDir: resolve(recipesDir),
     limits: { buildComponents: 300, updateChanges: 100 },

@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "aem-page-builder",
-  "version": "0.8.0-rc.7",
+  "version": "0.8.0-rc.8",
   "description": "Inspect, preview, author and verify native AEM 6.5 content using live components, policies and scoped changes.",
   "author": { "name": "TGAEM team" },
   "extensions": {

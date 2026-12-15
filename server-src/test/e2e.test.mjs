@@ -1,7 +1,7 @@
 // End-to-end: real MCP client → this server (stdio) → mock AEM 6.5.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -21,6 +21,9 @@ async function call(name, args = {}) {
 }
 
 const taskDir = mkdtempSync(join(tmpdir(), "aem-mcp-"));
+// A 1×1 PNG standing in for a screenshot downloaded from the Figma MCP (get_screenshot).
+const FRAME_PNG = join(taskDir, "frame.png");
+writeFileSync(FRAME_PNG, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"));
 before(async () => {
   aem = await startMockAem();
   await connect();
@@ -30,10 +33,9 @@ async function connect() {
   await client.connect(
     new StdioClientTransport({
       command: process.execPath,
-      args: ["--import", new URL("./mock-figma.mjs", import.meta.url).href, process.env.AEM_MCP_SERVER ?? new URL("../dist/index.js", import.meta.url).pathname],
+      args: [process.env.AEM_MCP_SERVER ?? new URL("../dist/index.js", import.meta.url).pathname],
       env: {
         ...process.env,
-        FIGMA_TOKEN: "fixture",
         AEM_URL: aem.url,
         AEM_USER: "agent",
         AEM_PASSWORD: "pw",
@@ -56,7 +58,8 @@ after(async () => {
 
 test("lists tools and prompts", async () => {
   const { tools } = await client.listTools();
-  for (const t of ["aem_inventory", "aem_build", "aem_update", "aem_remove", "aem_map_page", "figma_get_design"]) assert.ok(tools.some((x) => x.name === t), t);
+  for (const t of ["aem_inventory", "aem_build", "aem_update", "aem_remove", "aem_map_page", "aem_import_reference"]) assert.ok(tools.some((x) => x.name === t), t);
+  assert.deepEqual(tools.filter((x) => x.name.startsWith("figma_")).map((x) => x.name), [], "Figma is read through the Figma MCP, not this server");
   const { prompts } = await client.listPrompts();
   assert.deepEqual(prompts.map((p) => p.name).sort(), ["build_page_from_figma", "migrate_page"]);
 });
@@ -293,26 +296,6 @@ test("build reports misplaced single components and retains receipts if order ve
   }
 });
 
-test("Figma nested layouts carry parent-relative geometry, sizing and alignment", async () => {
-  const { simplify } = await import("../dist/figma.js");
-  const frame = simplify({
-    type: "FRAME", absoluteBoundingBox: { x: -500, y: 100, width: 900, height: 400 },
-    layoutMode: "HORIZONTAL", primaryAxisAlignItems: "SPACE_BETWEEN", counterAxisAlignItems: "CENTER",
-    children: [{
-      type: "FRAME", absoluteBoundingBox: { x: -470, y: 130, width: 200, height: 300 },
-      layoutSizingHorizontal: "FILL",
-      children: [{ type: "RECTANGLE", absoluteBoundingBox: { x: -450, y: 140, width: 160, height: 90 },
-        fills: [{ type: "IMAGE", imageRef: "hero", scaleMode: "FIT" }] }],
-    }],
-  });
-  assert.equal(frame.layout.primaryAlign, "SPACE_BETWEEN");
-  assert.equal(frame.layout.counterAlign, "CENTER");
-  assert.equal(frame.children[0].sizing.horizontal, "FILL");
-  const image = frame.children[0].children[0];
-  assert.deepEqual(image.box, { x: 20, y: 10, w: 160, h: 90 });
-  assert.equal(image.imageScaleMode, "FIT");
-});
-
 test("a rejected build never claims a competing author's node for rollback", async () => {
   const task = "competing";
   aem.faults.concurrentChild = "contested";
@@ -403,12 +386,18 @@ test("direct edits keep Date properties as dates", async () => {
   assert.equal(aem.get(path)["prism:expirationDate"], "Mon Mar 01 2027 11:30:00 GMT+0000");
 });
 
-test("figma_preview returns a native MCP image for the URL's frame", async () => {
-  const result = await client.callTool({ name: "figma_preview", arguments: { url: "https://www.figma.com/design/example/Page?node-id=1-2" } });
-  const image = result.content[0];
-  assert.equal(image.type, "image", image.text);
-  assert.equal(image.mimeType, "image/png");
-  assert.equal(Buffer.from(image.data, "base64").readUInt32BE(16), 1);
+test("aem_import_reference registers a downloaded Figma screenshot as a capture", async () => {
+  const imported = await call("aem_import_reference", { path: FRAME_PNG });
+  assert.match(imported.captureId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual([imported.width, imported.height], [1, 1]);
+  const same = await call("aem_compare_visual", { reference: imported.captureId, actual: imported.captureId });
+  assert.equal(same.error, 0, JSON.stringify(same));
+  assert.match((await call("aem_import_reference", { path: "frame.png" })).error, /absolute path/);
+  assert.match((await call("aem_import_reference", { path: join(taskDir, "missing.png") })).error, /not found/);
+  const notPng = join(taskDir, "notes.png");
+  writeFileSync(notPng, "not a png at all, just text padding.");
+  assert.match((await call("aem_import_reference", { path: notPng })).error, /Expected a PNG/);
+  assert.match((await call("aem_import_reference", { path: "/etc/hosts" })).error, /task folder, the temp directory or the project/);
 });
 
 test("component examples use the requested page and retain single-example compatibility", async () => {
@@ -733,9 +722,9 @@ test("Chromium measures responsive sections and trials policy classes before app
     const visualMatch = await call("aem_find_similar", { ...scope, reference });
     assert.equal(visualMatch.matches[0].section, section);
     assert.ok(visualMatch.matches[0].visualError > 0);
-    const viaFigma = await call("aem_find_similar", { ...scope, figmaUrl: "https://www.figma.com/design/example/Page?node-id=1-2" });
-    assert.ok(viaFigma.reference, JSON.stringify(viaFigma));
-    assert.equal(viaFigma.matches[0].section, section);
+    const { captureId: figmaReference } = await call("aem_import_reference", { path: FRAME_PNG });
+    const viaFigma = await call("aem_find_similar", { ...scope, reference: figmaReference });
+    assert.equal(viaFigma.matches[0].section, section, JSON.stringify(viaFigma));
     const site = await call("aem_discover_site", { ...scope, widths: [800,390] });
     assert.deepEqual(site.conventions.map(c => c.width), [800,390]);
     assert.match(site.conventions[1].mediaQueries.join(), /499px/);
@@ -814,7 +803,7 @@ test("paired benchmark checks a shared page once and scores both crops without w
   const start = aem.log.length;
   try {
     const [result] = await benchmark(client, [{
-      siteRoot: "/content/tg", views: [{ width: 390, figmaUrl: "https://www.figma.com/design/example/Page?node-id=1-2" }],
+      siteRoot: "/content/tg", views: [{ width: 390, png: FRAME_PNG }],
       mcp: { page: PAGE, selector: "#a", seconds: 50, interventions: 1 },
       independent: { page: PAGE, selector: "#b", seconds: 80, interventions: 3 },
     }]);
@@ -822,10 +811,205 @@ test("paired benchmark checks a shared page once and scores both crops without w
     assert.equal(result.delta.interventions, -2);
     assert.equal(result.delta.errors[0].error, -1);
     const tools = callTool.mock.calls.map(call => call.arguments[0].name);
-    for (const name of ["aem_discover_site", "aem_inventory", "aem_check_page", "figma_preview"])
+    for (const name of ["aem_discover_site", "aem_inventory", "aem_check_page", "aem_import_reference"])
       assert.equal(tools.filter(tool => tool === name).length, 1, name);
     assert.ok(aem.log.slice(start).every(r => r.method === "GET"));
   } finally {
     delete page.testHtml;
   }
 });
+
+const OPTIONALS = "/content/purchase/travelguard/us/en/purchase/optionals";
+
+test("purchase previews accept only supported scenarios and nonproduction targets", async () => {
+  const { purchaseFixture } = await import("../dist/purchase-fixtures.js");
+  const { checkPurchaseTarget, presentationAsset } = await import("../dist/purchase-preview.js");
+  const start = aem.log.length;
+  assert.match((await call("aem_render", { page: PAGE, purchaseScenario: "optionals-standard" })).error, /restricted/);
+  assert.ok((await call("aem_render", { page: OPTIONALS, purchaseScenario: "arbitrary" })).error);
+  assert.equal(aem.log.length, start);
+  for (const origin of ["https://example.org", "https://localhost.example.org", aem.url + "/context", "http://user@localhost"])
+    assert.throws(() => checkPurchaseTarget(origin, OPTIONALS));
+  checkPurchaseTarget(aem.url, OPTIONALS);
+  for (const [path, type, allowed] of [
+    ["/etc.clientlibs/tgfoundation/cards.min.js", "script", true],
+    ["/content/dam/config/branding-stylesheets/travelguard/css/travelguard.css?v=23", "stylesheet", true],
+    ["/content/dam/travelguard/icon%20file.svg", "image", true],
+    ["/content/dam/config/branding-stylesheets/travelguard-branding/fonts/NotoSans_wdth,wght.woff2", "font", true],
+    ["/content/dam/common-logos/travelguard/TravelGuard_RGB.svg", "image", true],
+    ["/content/dam/common-logos/travelguard/TravelGuard_White.svg", "image", true],
+    ["/content/dam/unrelated/upload.jpg", "image", false],
+    ["/content/dam/travelguard/app.js", "script", false],
+    ["/etc.clientlibs/foo.js", "fetch", false],
+    ["/etc.clientlibs/foo.js?redirect=anything", "script", false],
+    ["/etc.clientlibs/%2e%2e/service.js", "script", false],
+    ["/content/dam/%2Fother.png", "image", false],
+    ["https://example.org/etc.clientlibs/app.js", "script", false],
+    ["/service/quote.json", "xhr", false],
+  ]) assert.equal(presentationAsset(new URL(path, aem.url), aem.url, type), allowed, path);
+  for (const [scenario, codes, total] of [
+    ["optionals-standard", [], "100.00"], ["optionals-cfar", ["CFAR"], "135.00"], ["optionals-both", ["CFAR", "TMEUP"], "150.00"],
+  ]) {
+    const { storage } = purchaseFixture(scenario, "optionals");
+    const selected = JSON.parse(storage.selectedQuoteResponse).quoteResponse.quoteResponses[0];
+    assert.deepEqual(selected.detailedResponse, JSON.parse(storage.planProductDetailsResponse));
+    assert.deepEqual(selected.purchaseRequest.productDetails[0].benefitDetails.map(b => b.benefitCode), codes);
+    assert.equal(selected.purchaseRequest.productDetails[0].amounts[0].amountValues[0].value, total);
+    assert.deepEqual(JSON.parse(storage.retrieveOptionalsBenefitDetails), codes.map(code => ({ benefitCode: code.toLowerCase() })));
+    assert.deepEqual(JSON.parse(storage.quoteRequest).quoteRequest.productDetails[0].benefitDetails, JSON.parse(storage.retrieveOptionalsBenefitDetails));
+  }
+});
+
+test("synthetic Optionals binds before scripts, waits for cards, isolates widths and blocks service traffic",
+  { skip: !process.env.AEM_CHROME_PATH }, async () => {
+    // This small test page exercises the browser contract independently of the purchase application.
+    const content = aem.repo.content;
+    const previous = content.purchase;
+    const page = { testHtml: `<!doctype html><body><main id="cards" class="product-display">
+      <div data-quote-key="allOptionalsResponse"></div><div class="pct-shell">Loading</div></main>
+      <div class="product-display"><div data-quote-key="selectedQuoteResponse"></div><span id="total"></span></div>
+      <script>
+        const cards = document.querySelector('#cards');
+        if (sessionStorage.allOptionalsResponse) {
+          const quote = JSON.parse(sessionStorage.allOptionalsResponse).quoteResponse.quoteResponses[0];
+          const selected = JSON.parse(sessionStorage.selectedQuoteResponse).quoteResponse.quoteResponses[0];
+          const product = selected.purchaseRequest.productDetails[0];
+          const prior = localStorage.seen;
+          localStorage.seen = 'yes';
+          fetch('/unexpected-quote', { method: 'POST' }).catch(() => {});
+          fetch('/unexpected-lookup').catch(() => {});
+          new Image().src = '/unexpected-asset.png';
+          setTimeout(() => {
+            if (prior) return;
+            for (const pkg of quote.detailedResponse[0].packages) {
+              if (pkg.packageType !== '20') continue;
+              const {coverageCode, coverageName} = pkg.coverages[0];
+              const benefit = quote.purchaseRequest.productDetails[0].benefitDetails.find(b => b.benefitCode === coverageCode);
+              const card = document.createElement('section');
+              card.id = coverageCode + '-remove';
+              card.textContent = coverageName + ' $' + benefit.amounts[0].amountValues[0].value;
+              const checkbox = document.createElement('input');
+              checkbox.type = 'checkbox';
+              checkbox.name = coverageCode + '_checkbox';
+              checkbox.checked = sessionStorage[checkbox.name + '_val'] === 'yes';
+              card.append(checkbox);
+              cards.append(card);
+            }
+            document.querySelector('#total').textContent = '$' + product.amounts[0].amountValues[0].value;
+            cards.style.backgroundColor = product.benefitDetails.length ? 'green' : 'red';
+            document.querySelector('.pct-shell').remove();
+          }, 150);
+        } else {
+          cards.style.backgroundColor = 'blue';
+        }
+      </script>` };
+    content.purchase = { travelguard: { us: { en: { purchase: { optionals: page } } } } };
+    const args = { page: OPTIONALS, widths: [1280, 390], selector: "#cards", summaryOnly: true };
+    const start = aem.log.length;
+    try {
+      const reports = await call("aem_render", { ...args, purchaseScenario: "optionals-standard", includeBaseline: true,
+        preview: [{ selector: "#cards", atWidths: [390], styles: { "background-color": "yellow" } }] });
+      assert.ok(Array.isArray(reports), JSON.stringify(reports));
+      assert.deepEqual(reports.map(r => [r.width, r.previewOnly, r.metrics[0].background]), [
+        [1280, false, "rgb(255, 0, 0)"], [390, false, "rgb(255, 0, 0)"], [390, true, "rgb(255, 255, 0)"],
+      ]);
+      assert.ok(reports.every(r => r.synthetic && r.purchaseScenario === "optionals-standard"));
+      for (const purchaseScenario of ["optionals-cfar", "optionals-both"]) {
+        const result = await call("aem_render", { ...args, widths: [390], purchaseScenario });
+        assert.equal(result[0]?.metrics[0].background, "rgb(0, 128, 0)", JSON.stringify(result));
+      }
+      assert.deepEqual(aem.log.slice(start).map(r => [r.method, r.path]), Array(4).fill(["GET", OPTIONALS + ".html"]));
+      const [fresh] = await call("aem_render", { ...args, widths: [390] });
+      assert.equal(fresh.synthetic, undefined);
+      assert.equal(fresh.metrics[0].background, "rgb(0, 0, 255)");
+      page.testHtml = page.testHtml.replace("product.amounts[0].amountValues[0].value", "'999.00'");
+      const incomplete = await call("aem_render", { ...args, widths: [390], purchaseScenario: "optionals-cfar" });
+      assert.match(incomplete.error, /did not settle/);
+    } finally {
+      if (previous === undefined) delete content.purchase;
+      else content.purchase = previous;
+    }
+  });
+
+test("every journey profile shares the same traveler and price across its nine stages", async () => {
+  const { purchaseFixture, purchaseStep, steps } = await import("../dist/purchase-fixtures.js");
+  const root = OPTIONALS.slice(0, -9);
+  assert.equal(steps.length, 9);
+  for (const invalid of [root + "payment/child", root + "plans.html", root + "unknown", root + "checkout?foo"])
+    assert.throws(() => purchaseStep(invalid));
+  for (const [profile, travelers, plans, total] of [
+    ["standard", 1, 3, "100.00"], ["family", 4, 3, "355.00"], ["premium", 2, 3, "530.00"],
+    ["minimal", 1, 1, "65.00"], ["stress", 4, 3, "14129.00"],
+  ]) {
+    const stages = steps.map(step => purchaseFixture("purchase-" + profile, purchaseStep(root + step)));
+    const [start, travelerPage, selection, options] = stages;
+    assert.equal(start.storage.selectedQuoteResponse, undefined);
+    assert.equal(travelerPage.storage.quoteRequest, undefined);
+    const quotes = JSON.parse(selection.storage.initialQuoteResponse).quoteResponse.quoteResponses;
+    assert.equal(quotes.length, plans);
+    assert.equal(selection.storage.selectedQuoteResponse, undefined);
+    assert.ok(quotes.every(q => q.detailedResponse[0].packages[0].coverages.length > 4));
+    const requested = JSON.parse(options.storage.quoteRequest).quoteRequest;
+    assert.equal(requested.travelers.length, travelers);
+    assert.ok(quotes.some(q => q.purchaseRequest.productDetails[0].planCode === requested.productDetails[0].planCode));
+    for (const { step, storage } of stages) {
+      assert.equal(storage["multiTravellerLoop-replication-index"], String(travelers));
+      assert.equal(storage["replication-containers-list"], "multiTravellerLoop");
+      requested.travelers.forEach((t, idx) => {
+        const prefix = "multiTravellerLoop-replication-index-iteration_" + (idx + 1) + "_input_";
+        assert.equal(storage[prefix + "primaryTravalerFirstName"], t.firstName);
+        assert.equal(storage[prefix + "tripCost"], t.travelerTripPrice[0].value);
+      });
+      assert.equal(!!storage.allOptionalsResponse, step === "optionals");
+      assert.equal(!!storage.policyNumber, step === "confirmation");
+      assert.equal(storage.cardName, undefined);
+      assert.equal(storage.cvvNumber, undefined);
+      if (["start-your-quote", "travelers", "plans"].includes(step)) continue;
+      assert.equal(storage.TotalPremium, total);
+      assert.equal(storage.selectedQuoteResponse, options.storage.selectedQuoteResponse);
+      const product = JSON.parse(storage.selectedQuoteResponse).quoteResponse.quoteResponses[0].purchaseRequest.productDetails[0];
+      assert.equal(product.amounts[0].amountValues[0].value, total);
+      assert.deepEqual(product.benefitDetails.map(b => b.benefitCode), JSON.parse(storage.selectedOptionalCodes));
+    }
+  }
+});
+
+test("plan, payment and confirmation views stay synthetic and never contact services",
+  { skip: !process.env.AEM_CHROME_PATH }, async () => {
+    const content = aem.repo.content;
+    const previous = content.purchase;
+    const first = aem.log.length;
+    const pages = {};
+    content.purchase = { travelguard: { us: { en: { purchase: pages } } } };
+    try {
+      for (const step of ["plans", "payment", "confirmation"]) {
+        pages[step] = { testHtml: `<!doctype html><body>
+          <span class="material-symbols-rounded">check</span>
+          <div id="payment-details" class="product-display">
+            <div data-quote-key="${step === "plans" ? "initialQuoteResponse" : "selectedQuoteResponse"}"></div>
+            <div id="amount"></div>
+          </div><script>
+          const key = document.querySelector('[data-quote-key]').dataset.quoteKey;
+          const rows = JSON.parse(sessionStorage[key]).quoteResponse.quoteResponses;
+          document.querySelector('#amount').innerText = rows.map(row =>
+            row.detailedResponse[0].planDescription + ' ' +
+            row.detailedResponse[0].packages[0].coverages[0].coverageName + ' ' +
+            row.purchaseRequest.productDetails[0].amounts[0].amountValues[0].value
+          ).join(' ') + ' ' + (sessionStorage.policyNumber || '');
+          fetch('/purchase', { method: 'POST' }).catch(() => {});
+          new Image().src = '/unexpected.png';
+          </script>` };
+        const page = OPTIONALS.replace(/optionals$/, step);
+        const result = await call("aem_render", { page, widths: [390], purchaseScenario: "purchase-family", summaryOnly: true });
+        assert.equal(result[0]?.synthetic, true, JSON.stringify(result));
+        assert.equal(result[0].purchaseScenario, "purchase-family");
+        assert.ok(!result[0].warnings.some(w => w.includes("Symbols")));
+        if (step !== "plans") assert.ok(result[0].warnings.length);
+      }
+      assert.deepEqual(aem.log.slice(first).map(r => [r.method, r.path]),
+        Object.keys(pages).map(step => ["GET", OPTIONALS.replace(/optionals$/, step) + ".html"]));
+    } finally {
+      if (previous === undefined) delete content.purchase;
+      else content.purchase = previous;
+    }
+  });

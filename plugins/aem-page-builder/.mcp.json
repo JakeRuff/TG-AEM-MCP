@@ -16,8 +16,7 @@
         "AEM_ALLOW_PUBLISH": "${user_config.allow_publish}",
         "AEM_SOURCE_URL": "${user_config.source_url}",
         "AEM_SOURCE_USER": "${user_config.source_user}",
-        "AEM_SOURCE_PASSWORD": "${user_config.source_password}",
-        "FIGMA_TOKEN": "${user_config.figma_token}"
+        "AEM_SOURCE_PASSWORD": "${user_config.source_password}"
       }
     }
   }

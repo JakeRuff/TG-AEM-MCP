@@ -49,7 +49,7 @@ for (const host of ["claude", "codex"]) test(host + " plugin runs independently 
   const profile = join(root, ".aem-mcp/codex.json");
   const configure = roots => {
     if (codex) writeFileSync(profile, JSON.stringify({
-      AEM_URL: aem.url, AEM_USER: "agent", AEM_PASSWORD: "pw", AEM_ALLOWED_ROOTS: roots, AEM_READ_CONCURRENCY: "2",
+      AEM_URL: aem.url, AEM_USER: "agent", AEM_PASSWORD: "pw", AEM_ALLOWED_ROOTS: roots, AEM_READ_CONCURRENCY: "2", FIGMA_TOKEN: "retired-test-setting",
     }), { mode: 0o600 });
     else env.AEM_ALLOWED_ROOTS = roots;
   };

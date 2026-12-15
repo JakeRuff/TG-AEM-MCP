@@ -48,7 +48,7 @@ test("benchmark verifies both templates before scoring even when discovery is ch
   const output = { selector: "main", seconds: 30, interventions: 0 };
   const mcp = { ...output, page: siteRoot + "/a" };
   const independent = { ...output, page: siteRoot + "/b" };
-  const views = [{ width: 390, figmaUrl: "https://www.figma.com/design/example/Page?node-id=1-2" }];
+  const views = [{ width: 390, png: "/tmp/page-390.png" }];
   const article = "/conf/wknd/settings/wcm/templates/article-page-template";
   async function run(otherTemplate, bothLarge, brokenPage) {
     const client = { async callTool({ name, arguments: args }) {
@@ -63,8 +63,8 @@ test("benchmark verifies both templates before scoring even when discovery is ch
       }
       assert.equal(otherTemplate, article, "Reject invalid pairs before exporting or rendering");
       switch (name) {
-        case "figma_preview":
-          assert.equal(brokenPage, undefined, "Check both pages before exporting a reference");
+        case "aem_import_reference":
+          assert.equal(brokenPage, undefined, "Check both pages before importing a reference");
           return reply({ captureId: "frame" });
         case "aem_inventory": return reply({});
         case "aem_check_page": return reply({ ok: args.path !== brokenPage });
@@ -86,7 +86,7 @@ test("benchmark verifies both templates before scoring even when discovery is ch
 
 test("purchase review compares authoring cost even when both crops match at both widths", async () => {
   const siteRoot = "/content/site", page = siteRoot + "/checkout";
-  const views = [390, 1440].map(width => ({ width, figmaUrl: "https://www.figma.com/design/example/Order?node-id=1-" + width }));
+  const views = [390, 1440].map(width => ({ width, png: "/tmp/order-" + width }));
   const run = { page, seconds: 30, interventions: 0 };
   const mcp = { ...run, section: "order", selector: ".order", requests: 6, responseBytes: 6600, unnecessaryCssRules: 0 };
   const independent = { ...run, section: "order_copy", selector: ".copy", requests: 5, responseBytes: 1300, unnecessaryCssRules: 1 };
@@ -105,7 +105,7 @@ test("purchase review compares authoring cost even when both crops match at both
         return reply({ resultId: "id", chunk: discovery.slice(100), nextOffset: null });
       case "aem_inventory": return reply({});
       case "aem_check_page": return reply({ ok: true });
-      case "figma_preview": return reply({ captureId: args.url });
+      case "aem_import_reference": return reply({ captureId: args.path });
       case "aem_render": return reply(args.widths.map(width => ({ captureId: width })));
       case "aem_compare_visual":
         assert.ok(args.reference.endsWith("-" + args.actual));
