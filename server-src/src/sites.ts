@@ -94,11 +94,16 @@ export class Sites {
     return { ctx, profileId, policies: Object.keys(mappings).filter(k => k !== "template") };
   }
 
-  async discover(args: Scope & { limit: number; widths: number[] }) {
+  async discover(args: Scope & { limit: number; widths: number[]; compact?: boolean; componentLimit?: number; componentOffset?: number }) {
     const { ctx, profileId, policies } = await this.profile(args);
     const q = await this.client.queryBuilder({ path: args.siteRoot, type: "cq:Page", "p.limit": String(args.limit) });
     const pages = (q.hits ?? []).map((h: any) => h.path ?? h["jcr:path"]);
-    const map = await this.patterns(ctx);
+    const offset = args.componentOffset ?? 0;
+    const { items, total, previewUrl } = await this.patterns(ctx, offset, args.componentLimit);
+    const end = offset + items.length;
+    const pagination = args.componentLimit !== undefined || args.componentOffset !== undefined
+      ? { componentOffset: offset, totalComponents: total, nextComponentOffset: end < total ? end : null }
+      : {};
     const folders = new Set<string>();
     JSON.stringify(ctx.content, (_, v) => {
       if (typeof v === "string" && v.startsWith("/content/dam/")) folders.add(v.slice(0, v.lastIndexOf("/")));
@@ -113,28 +118,36 @@ export class Sites {
       }
     }
     return { conventions, profileId, siteRoot: args.siteRoot, template: ctx.template, policies, pages,
-      damFolders: [...folders], components: map, next: "Use aem_inventory for allowed components and dialogs. Learn approved reference pages with aem_learn_patterns." };
+      damFolders: [...folders], ...pagination,
+      ...(args.compact ? { page: ctx.page, previewUrl } : {}),
+      components: args.compact ? items.map(({ section, type, styles }) => ({ section, type, styles })) : items,
+      next: "Use aem_inventory for allowed components and dialogs. Learn approved reference pages with aem_learn_patterns." };
   }
 
-  private async patterns(ctx: PageContext) {
-    const patterns: Pattern[] = [];
+  private async patterns(ctx: PageContext, offset = 0, limit = Infinity) {
+    const items: Pattern[] = [];
+    const previewUrl = this.client.url(ctx.page + ".html", "wcmmode=disabled");
+    let total = 0;
     const walk = async (parent: any, prefix: string) => {
       for (const [key, node] of Object.entries<any>(parent)) {
         if (!node || typeof node !== "object" || Array.isArray(node)) continue;
         const section = prefix ? prefix + "/" + key : key;
         const type = node["sling:resourceType"];
-        if (type) {
+        // Count every component in authored order, resolving policies only for requested rows.
+        if (type && total++ >= offset && items.length < limit) {
           const pol = await this.policies.policyFor(ctx, section, type);
           const styles = this.policies.labelsFor(this.policies.styleGroups(pol?.node), [node["cq:styleIds"] ?? []].flat());
           const children = Object.values<any>(node).map(n => n?.["sling:resourceType"]).filter(Boolean);
-          const terms = [key, type, ...styles, ...children, node["jcr:title"], node.title].join(" ").slice(0, 800);
-          patterns.push({ page: ctx.page, section, type, styles, terms, previewUrl: this.client.url(ctx.page + ".html", "wcmmode=disabled") });
+          // A child component named "title" is a node, not a text property.
+          const terms = [key, type, ...styles, ...children, node["jcr:title"], node.title]
+            .flat().filter(value => typeof value === "string" || typeof value === "number").join(" ").slice(0, 800);
+          items.push({ page: ctx.page, section, type, styles, terms, previewUrl });
         }
         await walk(node, section);
       }
     };
     await walk(ctx.content, "");
-    return patterns;
+    return { items, total, previewUrl };
   }
 
   private read(id: string): Pattern[] {
@@ -160,7 +173,8 @@ export class Sites {
       if (page !== args.siteRoot && !page.startsWith(args.siteRoot + "/")) throw new Error("Reference outside siteRoot");
       const ref = page === ctx.page ? ctx : await this.policies.pageContext(page);
       if (ref.template !== ctx.template) throw new Error("Learn different templates in separate profiles.");
-      learned.push(...await this.patterns(ref));
+      const { items } = await this.patterns(ref);
+      learned.push(...items);
     }
     for (const sample of args.samples) {
       const pattern = learned.find(p => p.page === sample.page && p.section === sample.section);
@@ -202,7 +216,8 @@ export class Sites {
   async remember(scope: Scope, section: string, selector: string, gains: number[],
     views: { width: number; captureId: string }[]) {
     const { profileId, ctx } = await this.profile(scope);
-    const current = (await this.patterns(ctx)).find(p => p.section === section);
+    const { items } = await this.patterns(ctx);
+    const current = items.find(p => p.section === section);
     if (!current) throw new Error("Section missing after verification.");
     current.verifiedGain = gains.reduce((sum, n) => sum + n, 0) / gains.length;
     current.samples = views.map(({ captureId, width }) => ({ captureId, width, selector }));
@@ -217,7 +232,9 @@ export class Sites {
     if (!tokens.size && !args.reference) throw new Error("Supply search keywords or a reference capture ID.");
     const reference = args.reference ? this.visual.read(args.reference) : undefined;
     const matches = this.read(profileId).map(pattern => {
-      const words = new Set(pattern.terms.toLowerCase().match(/[\p{L}\p{N}]+/gu));
+      // Ignore artifacts from older profiles without rewriting stored samples.
+      const terms = pattern.terms.replaceAll("[object Object]", " ");
+      const words = new Set(terms.toLowerCase().match(/[\p{L}\p{N}]+/gu));
       const score = [...tokens].filter(t => words.has(t)).length;
       if (reference && pattern.samples?.length) {
         const errors = pattern.samples.flatMap(sample => {
@@ -228,11 +245,11 @@ export class Sites {
             throw error;
           }
         });
-        if (!errors.length) return { ...pattern, score };
+        if (!errors.length) return { ...pattern, terms, score };
         const visualError = Math.min(...errors);
-        return { ...pattern, visualError, score: 1 + tokens.size + (1 - visualError) + 0.1 * score / Math.max(1, tokens.size) };
+        return { ...pattern, terms, visualError, score: 1 + tokens.size + (1 - visualError) + 0.1 * score / Math.max(1, tokens.size) };
       }
-      return { ...pattern, score };
+      return { ...pattern, terms, score };
     }).filter(p => p.score).sort((a,b) => b.score - a.score).slice(0, args.limit);
     return { profileId, matches };
   }

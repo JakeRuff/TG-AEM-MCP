@@ -1,16 +1,16 @@
 # Change and verify
 
-Check aem_info and use aem_inventory on the target. For a missing page confirm the template and preview aem_create_page first. Keep a single task ID. Inspect current values and snapshot the affected section with aem_snapshot. Resolve target paths and shared impact before proposing any mutation.
+Use current aem_info and aem_inventory results for the target. For a missing page confirm the template and preview aem_create_page first. Keep one task ID. Before proposing changes, resolve paths and shared impact, inspect current values and snapshot the affected section with aem_snapshot.
 
 - For content changes use aem_update with expected values. For new components use aem_build or aem_clone_section. Check links, DAM references, visibility conditions and ordering in the dry run.
 - For an explicitly requested direct property edit use aem_get_node and aem_edit_node on the exact existing node. Show the diff and affected consumers. Apply only the approved previewId once. Never expand the configured roots to make a request succeed.
 - Review warnings and unsupported items with the user. Apply the approved scope only. Keep DAM uploads, shared policy edits and publishing separate.
 
-For aem_build and aem_update include any markup assertions in expect during the dry run. Use full:true to inspect compiled values when needed. After review, call aem_apply_plan with the returned previewId, the same task and dryRun:false. Each ID works once in the same session for up to ten minutes. If the stored values or resolved write change, review a fresh preview. If a write fails or checks fail, inspect the current values and receipt before planning further changes.
+For aem_build and aem_update include markup assertions in expect during the dry run. Use full:true for compiled values when needed. After review, call aem_apply_plan with the returned previewId, same task and dryRun:false. Each ID works once in the same session for up to ten minutes. If stored values or the resolved write change, review a fresh preview.
 
-Follow verification.md. Read back the changed fields. Check aem_check_page and fresh aem_render views without preview. Record the receipt, widths checked and remaining gaps with aem_save_evidence. A rendered form does not prove submission works.
+Follow verification.md. Check changed fields and markup. Reuse successful readback and matching expect results. Run aem_check_page for remaining checks. Inspect fresh aem_render views without preview. Record receipt, widths and gaps with aem_save_evidence. A rendered form does not prove submission works.
 
-On an uncertain response inspect aem_receipts and current content before any retry. For batches inspect the original jobId. Preview aem_rollback where supported and check for intervening edits. For direct edits preview a new diff against the stored before-values. Report any recovery limits.
+After failed writes, failed checks or uncertain responses, inspect aem_receipts and current content before replanning or retrying. For batches inspect the original jobId. Preview aem_rollback where supported and check for intervening edits. For direct edits preview a new diff against stored before-values. Report recovery limits.
 
 ## Conditional forms
 

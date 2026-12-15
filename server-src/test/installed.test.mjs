@@ -27,7 +27,7 @@ for (const host of ["claude", "codex"]) test(host + " plugin runs independently 
   const aem = await startMockAem();
   let client;
   t.after(async () => { await client?.close(); aem.close(); });
-  const settings = { aem_url: aem.url, aem_user: "agent", aem_password: "pw" };
+  const settings = { aem_url: aem.url, aem_user: "agent", aem_password: "pw", read_concurrency: "2" };
   const env = { HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: cwd };
   if (codex) {
     Object.assign(env, { PLUGIN_DATA: data, PLUGIN_ROOT: plugin, AEM_ALLOWED_ROOTS: "/content", AEM_ALLOW_PUBLISH: "true" });
@@ -49,7 +49,7 @@ for (const host of ["claude", "codex"]) test(host + " plugin runs independently 
   const profile = join(root, ".aem-mcp/codex.json");
   const configure = roots => {
     if (codex) writeFileSync(profile, JSON.stringify({
-      AEM_URL: aem.url, AEM_USER: "agent", AEM_PASSWORD: "pw", AEM_ALLOWED_ROOTS: roots,
+      AEM_URL: aem.url, AEM_USER: "agent", AEM_PASSWORD: "pw", AEM_ALLOWED_ROOTS: roots, AEM_READ_CONCURRENCY: "2",
     }), { mode: 0o600 });
     else env.AEM_ALLOWED_ROOTS = roots;
   };
@@ -149,6 +149,18 @@ for (const host of ["claude", "codex"]) test(host + " plugin runs independently 
   assert.equal(page, "/content/tg/us/en/sample");
   const inventory = await call("aem_inventory", { page });
   assert.ok(inventory.containers.some(c => c.rel === "root/container"));
+  // Exercise the installed adapter, including the private profile in Codex.
+  let active = 0, peak = 0;
+  aem.faults.beforeGet = async path => {
+    if (!path.startsWith("/content/check_")) return;
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    active--;
+  };
+  const items = Array.from({ length: 4 }, (_, i) => ({ linkURL: "/content/check_" + i, text: "Check" }));
+  const preview = await call("aem_build", { page, parent: "root/container", components: [{ type: "linklist", items }] });
+  assert.equal(peak, 2, JSON.stringify(preview));
+  assert.equal(preview.errors.filter(e => e.includes("Internal link target not found")).length, 4);
   const outside = await client.callTool({ name: "aem_create_page", arguments: { ...plan, parentPath: "/content/other", dryRun: false } });
   assert.ok(outside.isError);
   assert.match(outside.content[0].text, /outside AEM_ALLOWED_ROOTS/);

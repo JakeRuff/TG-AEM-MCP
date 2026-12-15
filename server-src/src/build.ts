@@ -2,7 +2,7 @@ import { formScope, checkConditions } from "./conditions.js";
 import { renameSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { AemClient, AemError } from "./aem.js";
+import { AemClient, AemError, orderedReads } from "./aem.js";
 import { ComponentRegistry } from "./dialog.js";
 import { type PageContext, PolicyResolver } from "./policy.js";
 import { BuildPlan, Compiled, PlanCompiler, checkSwatches, checkReferences, collectIds, convertField, getDeep, newSink, reserveHtmlId } from "./plan.js";
@@ -260,9 +260,13 @@ export class Builder {
     }
 
     // Readback also runs after a failure, so anything that does exist is recorded, not assumed absent.
-    for (const node of receipt.nodes) {
+    // Share the read limit even when Sling splits a large subtree.
+    const reads = orderedReads(receipt.nodes, this.aem.readConcurrency, (node, slots) =>
+      this.aem.getJson(node.path, "infinity", slots));
+    for await (const [node, result] of reads) {
       try {
-        const actual = await this.aem.getJson(node.path, "infinity");
+        if (result.status === "rejected") throw result.reason;
+        const actual = result.value;
         node.snapshot = trimJcr(actual);
         node.status = receipt.contentAccepted ? "created" : "unknown";
         compareTree(node.intended, actual, node.path, receipt.readback.mismatches);

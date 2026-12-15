@@ -30,6 +30,18 @@ const WRITE_TIMEOUT_MS = 120_000;
 
 type Read = { json: any } | { allowed: number };
 
+/** Settle a bounded batch before reporting any result. Consumers handle failures in plan order. */
+export async function* orderedReads<T, R>(items: T[], concurrency: number, read: (item: T, slots: number) => Promise<R>) {
+  const limit = Number.isInteger(concurrency) && concurrency >= 1 && concurrency <= 4 ? concurrency : 1;
+  for (let i = 0; i < items.length; i += limit) {
+    const batch = items.slice(i, i + limit);
+    // A single large subtree can use the whole budget. Sibling subtrees must share it.
+    const slots = Math.floor(limit / batch.length);
+    const results = await Promise.allSettled(batch.map(async item => read(item, slots)));
+    for (const [j, item] of batch.entries()) yield [item, results[j]] as const;
+  }
+}
+
 /**
  * Minimal HTTP client for AEM 6.5 (on-prem / AMS, service packs, non-LTS).
  * Uses only APIs that exist on classic 6.5: Sling GET/POST servlets, WCMCommand,
@@ -40,6 +52,8 @@ export class AemClient {
   private user?: Promise<string | undefined>;
 
   constructor(public readonly cfg: AemInstanceConfig, private guard?: WriteGuard, public readonly label = "target") {}
+
+  get readConcurrency() { return this.cfg.readConcurrency ?? 4; }
 
   authHeaders(): Record<string, string> {
     if (this.cfg.cookie) return { Cookie: this.cfg.cookie };
@@ -114,8 +128,8 @@ export class AemClient {
    * so the tree is then read at the offered depth and every node at the cut is read on its own.
    * The result is never silently shallower than asked for.
    */
-  async getJson(path: string, depth: number | "infinity" = 1): Promise<any> {
-    return this.readTree(path, depth === "infinity" ? Infinity : depth, { left: MAX_TREE_REQUESTS });
+  async getJson(path: string, depth: number | "infinity" = 1, slots?: number): Promise<any> {
+    return this.readTree(path, depth === "infinity" ? Infinity : depth, { left: MAX_TREE_REQUESTS }, slots);
   }
 
   private async readOnce(path: string, selector: string, budget: { left: number }): Promise<Read> {
@@ -145,7 +159,7 @@ export class AemClient {
     }
   }
 
-  private async readTree(path: string, depth: number, budget: { left: number }): Promise<any> {
+  private async readTree(path: string, depth: number, budget: { left: number }, slots?: number): Promise<any> {
     const first = await this.readOnce(path, depth === Infinity ? "infinity" : String(depth), budget);
     if ("json" in first) return first.json;
     const level = Math.max(1, Math.min(first.allowed, depth));
@@ -161,6 +175,14 @@ export class AemClient {
       }
     };
     walk(top.json, path, 0);
+    if (slots !== undefined) {
+      const reads = orderedReads(cut, slots, (c, share) => this.readTree(c.path, depth - level, budget, share));
+      for await (const [c, result] of reads) {
+        if (result.status === "rejected") throw result.reason;
+        c.parent[c.key] = result.value;
+      }
+      return top.json;
+    }
     for (let i = 0; i < cut.length; i += 4) {
       await Promise.all(
         cut.slice(i, i + 4).map(async (c) => {

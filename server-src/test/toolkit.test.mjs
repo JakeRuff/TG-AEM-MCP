@@ -123,3 +123,91 @@ test("purchase review compares authoring cost even when both crops match at both
     errors: views.map(({ width }) => ({ width, error: 0 })),
   });
 });
+
+test("build read configuration defaults to four and falls back to serial for invalid values", async t => {
+  const { loadConfig } = await import("../dist/config.js");
+  const key = "AEM_READ_CONCURRENCY";
+  const prior = process.env[key];
+  t.after(() => {
+    if (prior === undefined) delete process.env[key];
+    else process.env[key] = prior;
+  });
+  delete process.env[key];
+  assert.equal(loadConfig().target.readConcurrency, 4);
+  for (const value of ["1", "2", "3", "4", "5", "0", "-1", "1.5", "invalid"]) {
+    process.env[key] = value;
+    assert.equal(loadConfig().target.readConcurrency, /^[1-4]$/.test(value) ? Number(value) : 1);
+  }
+});
+
+test("reference checks preserve each original diagnostic and only share reads within a pass", async () => {
+  const { checkReferences, newSink } = await import("../dist/plan.js");
+  const calls = [];
+  let active = 0, peak = 0;
+  const client = { readConcurrency: 2, async exists(path) {
+    calls.push(path);
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setImmediate(resolve));
+    active--;
+    return false;
+  } };
+  const pass = async () => {
+    const sink = newSink();
+    sink.assets.push("/content/dam/missing", "/content/dam/missing");
+    sink.links.push("/content/a.html?q=1", "/content/b", "/content/a#two", "/content/b", "odd", "https://example.org");
+    await checkReferences(client, sink);
+    assert.deepEqual(sink.errors, [
+      "Asset not found in DAM: /content/dam/missing",
+      "Internal link target not found: /content/a.html?q=1",
+      "Internal link target not found: /content/b",
+      "Internal link target not found: /content/a#two",
+    ]);
+    assert.deepEqual(sink.warnings, ["Unusual link: odd"]);
+  };
+  await pass();
+  await pass();
+  const expected = ["/content/dam/missing", "/content/a", "/content/b"];
+  assert.deepEqual(calls, [...expected, ...expected]);
+  assert.equal(peak, 2);
+});
+
+test("reference failures settle in-flight reads and propagate the first failure in plan order", async () => {
+  const { checkReferences, newSink } = await import("../dist/plan.js");
+  const sink = newSink();
+  sink.links.push("/content/first", "/content/second", "/content/third");
+  const finished = [];
+  const client = { readConcurrency: 2, async exists(path) {
+    if (path.endsWith("first")) await new Promise(resolve => setImmediate(resolve));
+    finished.push(path);
+    throw new Error(path);
+  } };
+  await assert.rejects(checkReferences(client, sink), { message: "/content/first" });
+  assert.deepEqual(finished, ["/content/second", "/content/first"]);
+});
+
+test("Sling depth fallback shares the readback limit across trees and nested splits", async () => {
+  const { AemClient, orderedReads } = await import("../dist/aem.js");
+  const client = new AemClient({ url: "http://localhost" });
+  let active = 0, peak = 0;
+  client.request = async path => {
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setImmediate(resolve));
+    active--;
+    if (path.endsWith(".1.json")) return Response.json({ a: {}, b: {}, c: {} });
+    const node = path.replace(/\.infinity\.json$/, "");
+    if (node.split("/").length < 4) return Response.json([node + ".1.json"], { status: 300 });
+    return Response.json({ value: node });
+  };
+  for (const limit of [1, 2, 4]) {
+    peak = 0;
+    const reads = orderedReads(["/one", "/two", "/three"], limit, (path, slots) => client.getJson(path, "infinity", slots));
+    const values = [];
+    for await (const [path, result] of reads) {
+      assert.equal(result.status, "fulfilled");
+      assert.equal(result.value.c.b.value, path + "/c/b");
+      values.push(path);
+    }
+    assert.deepEqual(values, ["/one", "/two", "/three"]);
+    assert.ok(peak <= limit && peak >= Math.min(3, limit));
+  }
+});

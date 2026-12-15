@@ -215,6 +215,7 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
       return send(503, "temporarily unavailable", "text/plain");
     }
     if (req.method === "GET") {
+      if (faults.beforeGet) await faults.beforeGet(path);
       if (path === "/libs/granite/csrf/token.json") return send(200, { token });
       if (path === "/libs/granite/security/currentuser.json") return send(200, { authorizableId: user, home: "/home/users/a/" + user });
       if (path === "/bin/querybuilder.json") return send(200, query(url.searchParams));

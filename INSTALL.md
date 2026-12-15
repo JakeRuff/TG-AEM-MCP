@@ -52,6 +52,8 @@ Try “Inspect the hero on /content/example/en/home. Show a tighter version at 1
 
 For changes, set writable paths narrowly. Direct node paths separately allow property edits on existing nodes, including shared policies. Review the dry run and verify readback and the rendered page. Publishing requires a separate request.
 
+By default each build checks up to four assets, links or saved components at once. On a busy author, set **Concurrent build reads** in Claude or `"AEM_READ_CONCURRENCY": "1"` in the private Codex profile for serial checks. Use a string from `"1"` to `"4"` and restart the server. This setting does not change write order or permissions.
+
 The server stores evidence and saved work under `CLAUDE_PLUGIN_DATA/tasks` in Claude or `PLUGIN_DATA/tasks` in Codex when available, otherwise `~/.aem-mcp/tasks`. Check the actual folder with `aem_info`. Protect it like author content. Standalone MCP and Claude can override the folder with `AEM_TASK_DIR`.
 
 ## Use it
@@ -148,7 +150,13 @@ Reviewed builds and updates recheck selected style classes even if the policy ID
 
 ### Discovery and recovery
 
-`aem_discover_site` samples typography, colors, spacing, layout and accessible width media queries in Chrome at 1440 and 390 pixels by default. Treat them as observations from the supplied page. Pass `widths: []` for repository data alone. Use `summaryOnly: true` on `aem_render` for capture IDs and wrapper metrics during repeated comparisons. Successful corrections enter the profile only after a fresh render shows improvement across the supplied views with no regression.
+`aem_discover_site` samples typography, colors, spacing, layout and accessible width media queries in Chrome at 1440 and 390 pixels by default. Treat them as observations from the supplied page. Pass `widths: []` for repository data alone. Successful corrections enter the profile only after a fresh render shows improvement across the supplied views with no regression.
+
+### Smaller tool responses
+
+- For a visual check use `aem_render` with `compact: true`. You get the same PNGs and capture IDs with metrics for the selected wrapper only. Omit `compact` to also measure up to 100 descendants. For comparisons without image attachments, `summaryOnly: true` takes precedence.
+- For an overview use `aem_discover_site` with `compact: true`. It returns the page and preview URL once and lists each section, resource type and styles. Omit `compact` to include search terms per component.
+- `limit` controls page candidates. To browse a large component list, set `componentLimit` to 1–100. Pass the returned `nextComponentOffset` as `componentOffset` on the next call until it is null. Each call reads the current page, so start again if the structure changes. Omit both options for the complete list.
 
 Use `aem_build_pages` with a task and an array of up to 20 `plans`, each targeting a different existing page and a parent relative to jcr:content. Review each saved plan and any policy proposals. Shared policy changes require separate approval. Apply with just the returned `jobId` and `dryRun: false`. The job persists under `AEM_TASK_DIR/jobs`. Reuse that ID after a restart, omitting dryRun to inspect progress. Keep the same private task directory and AEM instance.
 
