@@ -1,10 +1,11 @@
 {
   "name": "aem65-page-builder-mcp",
-  "version": "0.8.0-rc.5",
+  "version": "0.8.0-rc.7",
   "description": "Inspect, preview, author and verify native AEM 6.5 content using live components, policies and scoped changes.",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",
+    "benchmark:build": "npm run build && node test/build-benchmark.mjs",
     "test:live": "node test/live.mjs",
     "start": "node dist/index.js",
     "test": "npm run build && node --test test/e2e.test.mjs test/regression.test.mjs test/toolkit.test.mjs test/installed.test.mjs",

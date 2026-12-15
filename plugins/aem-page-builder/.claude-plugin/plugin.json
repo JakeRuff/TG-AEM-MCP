@@ -1,7 +1,7 @@
 {
   "name": "aem-page-builder",
   "displayName": "AEM 6.5 Page Builder",
-  "version": "0.8.0-rc.5",
+  "version": "0.8.0-rc.7",
   "description": "Inspect, preview, author and verify native AEM 6.5 content using live components, policies and scoped changes.",
   "author": { "name": "TGAEM team" },
   "keywords": ["aem", "aem-6.5", "figma", "migration", "mcp"],
@@ -32,6 +32,12 @@
       "description": "Only if the author has no basic auth (SSO): login-token=... copied from a signed-in browser. It expires.",
       "sensitive": true,
       "default": ""
+    },
+    "read_concurrency": {
+      "type": "string",
+      "title": "Concurrent build reads",
+      "description": "Use 1 to 4 concurrent asset, link and component checks. Set 1 for serial checks on busy authors.",
+      "default": "4"
     },
     "allowed_roots": {
       "type": "string",

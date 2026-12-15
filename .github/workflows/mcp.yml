@@ -23,6 +23,7 @@ jobs:
           cache-dependency-path: server-src/package-lock.json
       - run: npm ci
       - run: npm test
+      - run: node test/build-benchmark.mjs
       - run: npm run bundle
       - run: git diff --exit-code --stat -- ../plugins/aem-page-builder
       - run: npm test

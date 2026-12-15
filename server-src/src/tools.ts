@@ -170,7 +170,14 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
 
   server.registerTool("aem_discover_site", {
     description: "Inspect an approved siteRoot and representative page. Get same-site page candidates, template, policies, authored patterns and DAM folders.",
-    inputSchema: { ...scope, widths: z.array(shot.width).max(4).default([1440, 390]).describe("Discover computed brand conventions. Use [] for repository only."), limit: z.number().int().min(1).max(100).default(20) },
+    inputSchema: {
+      ...scope,
+      widths: z.array(shot.width).max(4).default([1440, 390]).describe("Discover computed brand conventions. Use [] for repository only."),
+      limit: z.number().int().min(1).max(100).default(20).describe("Page candidates only."),
+      compact: z.boolean().default(false).describe("Return page and previewUrl once, with section, type and styles per component."),
+      componentLimit: z.number().int().min(1).max(100).optional().describe("Page through components. Omit for all."),
+      componentOffset: z.number().int().nonnegative().optional().describe("Zero-based start. Continue with nextComponentOffset until null."),
+    },
   }, wrap((args: Parameters<Sites["discover"]>[0]) => sites.discover(args)));
 
   server.registerTool("aem_learn_patterns", {
@@ -211,9 +218,10 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     inputSchema: {
       page: pagePath, selector: shot.selector, widths, preview: previewChanges.optional(),
       includeBaseline: z.boolean().default(false),
+      compact: z.boolean().default(false).describe("Keep PNGs and capture IDs with wrapper metrics only."),
       summaryOnly: z.boolean().default(false).describe("Return capture IDs and wrapper metrics without PNG payloads."),
     },
-  }, async ({ page, selector, widths, summaryOnly, preview, includeBaseline }) => {
+  }, async ({ page, selector, widths, compact, summaryOnly, preview, includeBaseline }) => {
     try {
       if (includeBaseline && !preview) throw new Error("includeBaseline requires preview edits.");
       if (preview?.some(edit => edit.atWidths?.some(w => !widths.includes(w))))
@@ -225,7 +233,7 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
           const tab = await open(width);
           const edits = preview?.filter(edit => !edit.atWidths || edit.atWidths.includes(width)) ?? [];
           const capture = async (previewOnly: boolean) => {
-            const { data, ...report } = await visual.capture(tab, selector, summaryOnly ? 1 : undefined);
+            const { data, ...report } = await visual.capture(tab, selector, compact || summaryOnly ? 1 : undefined);
             reports.push({ ...report, previewOnly, captureId: visual.save(data) });
             if (!summaryOnly) images.push({ type: "image", mimeType: "image/png", data: Buffer.from(data).toString("base64") });
           };

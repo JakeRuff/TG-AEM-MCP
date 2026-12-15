@@ -9,6 +9,7 @@
         "AEM_USER": "${user_config.aem_user}",
         "AEM_PASSWORD": "${user_config.aem_password}",
         "AEM_COOKIE": "${user_config.aem_cookie}",
+        "AEM_READ_CONCURRENCY": "${user_config.read_concurrency}",
         "AEM_ALLOWED_ROOTS": "${user_config.allowed_roots}",
         "AEM_NODE_ROOTS": "${user_config.node_roots}",
         "AEM_ALLOW_UPLOADS": "${user_config.allow_uploads}",

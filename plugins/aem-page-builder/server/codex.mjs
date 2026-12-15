@@ -6,7 +6,7 @@ import { lstatSync, readFileSync } from "node:fs";
 
 const file = join(homedir(), ".aem-mcp", "codex.json");
 const strings = ["AEM_URL", "AEM_USER", "AEM_PASSWORD", "AEM_COOKIE", "AEM_TOKEN",
-  "AEM_ALLOWED_ROOTS", "AEM_NODE_ROOTS", "AEM_SOURCE_URL", "AEM_SOURCE_USER",
+  "AEM_ALLOWED_ROOTS", "AEM_NODE_ROOTS", "AEM_READ_CONCURRENCY", "AEM_SOURCE_URL", "AEM_SOURCE_USER",
   "AEM_SOURCE_PASSWORD", "AEM_SOURCE_COOKIE", "AEM_SOURCE_TOKEN", "FIGMA_TOKEN"];
 const flags = ["AEM_ALLOW_UPLOADS", "AEM_ALLOW_PUBLISH"];
 

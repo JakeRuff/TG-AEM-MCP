@@ -39,6 +39,12 @@ See [the setup and example](../INSTALL.md#site-profiles-and-visual-checks). Run 
 - Give `aem_get_component` an `exampleRoot` such as `/content/site/en/reference` and `exampleLimit` from 1 to 5. The default returns one example from the supplied page. Without a page or explicit root the search starts at /content. Multiple examples include the original `example` and an `examples` array.
 - Use `aem_rendered_section` with a page path, CSS selector and zero-based index to compare the markup of a working section and your target. It returns server HTML with scripts, styles, templates and input values removed. Use browser tools for computed styles, screenshots and client-side interactions.
 
+## Compact responses
+
+Both `aem_render` and `aem_discover_site` accept `compact: true`. See the [response options](../INSTALL.md#smaller-tool-responses). Compact rendering limits only the metrics collected. Image decoding, capture resolution and comparison stay unchanged.
+
+Discovery pagination works with either output format. An explicit `componentOffset` (zero-based) or `componentLimit` adds `componentOffset`, `totalComponents` and `nextComponentOffset` to the response. The server counts all authored components and resolves styles for the requested range in tree order. It still reads the page to determine the total and DAM folders. Learning and search use complete patterns independently of discovery options.
+
 ## Large responses in 0.2.4
 
 Responses over 90,000 characters return a JSON envelope. Append each `chunk` in order, calling `aem_read_result` with the same `resultId` and the returned `nextOffset` as `offset` until it is null. Parse the combined text once. The server retains the last four large results in memory for the session. If a write result expires, inspect its receipt and the current page before retrying.
@@ -79,7 +85,7 @@ Migration maps preserve full text, rich-text flags and responsive settings. Buil
 - Required fields are present. A field the dialog only shows in some states gives a warning instead; `null` leaves a required field empty on purpose.
 - Styles exist in the policy that applies in that container, and single-select groups get one option.
 - Rich text passes an allowlist: no `on*` attributes, no `javascript:`/`data:` links, `text-align` as the only inline style.
-- Internal `/content` links, page pickers and DAM references exist.
+- Internal `/content` links, page pickers and DAM references exist. References resolving to the same lookup path share a GET within that pass. Each distinct URL keeps its own diagnostic. Applying a reviewed plan checks references again.
 - Images have `alt`, `isDecorative: true`, or an explicit `altValueFromDAM: true`.
 - HTML ids are unique on the page; node names are unique among siblings; `position` names an existing sibling.
 - At most 300 components per plan, 100 changes per update.
@@ -137,6 +143,10 @@ npm test                              # tests with AEM_CHROME_PATH: MCP client â
 node test/probes.mjs dist/index.js    # the 15 review probes against this build
 ```
 
+### Offline build benchmark
+
+Run `npm run benchmark:build` from `server-src`. The benchmark previews and applies the same 24 WKND teasers on two fresh mock authors, first with serial checks and then with four concurrent reads. Each GET has 10 ms of simulated latency. It compares stored content, order, receipt nodes and warnings, and checks for fresh asset and link reads, a single content POST, complete readback and successful markup verification. Timings are informational. To exercise the packaged server set `AEM_MCP_SERVER=../plugins/aem-page-builder/server/aem-server.mjs`.
+
 ### Configuration (environment variables)
 
 | Variable | Purpose |
@@ -149,6 +159,7 @@ node test/probes.mjs dist/index.js    # the 15 review probes against this build
 | `AEM_SOURCE_URL`, `AEM_SOURCE_USER`, `AEM_SOURCE_PASSWORD` / `AEM_SOURCE_COOKIE` | Optional older instance to migrate from. The client for it cannot write. |
 | `AEM_ALLOW_UPLOADS` | `true` to enable DAM uploads (default off) |
 | `AEM_ALLOW_PUBLISH` | `true` to enable replication (default off) |
+| `AEM_READ_CONCURRENCY` | 1â€“4 concurrent reads per validation or build readback pass. Defaults to 4. Invalid values use 1. Applies to DAM and link existence checks and verification of newly built subtrees. |
 | `AEM_TASK_DIR` | Private folder for receipts and evidence, defaults to plugin data/tasks or ~/.aem-mcp/tasks |
 | `AEM_RECIPES_DIR` | Optional explicit override for bundled guides |
 | `FIGMA_TOKEN` | Optional Figma personal access token for the REST tools |

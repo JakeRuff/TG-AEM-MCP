@@ -10,6 +10,7 @@ export interface AemInstanceConfig {
   /** Raw Cookie header, e.g. "login-token=..." copied from an authenticated author session. */
   cookie?: string;
   token?: string; // optional bearer token
+  readConcurrency?: number;
 }
 
 export interface Config {
@@ -53,11 +54,15 @@ function instance(prefix: string, url: string): AemInstanceConfig {
 
 export function loadConfig(): Config {
   const sourceUrl = env("AEM_SOURCE_URL");
+  const reads = env("AEM_READ_CONCURRENCY", "4")!;
   const bundled = fileURLToPath(new URL("../recipes/", import.meta.url));
   const recipesDir = env("AEM_RECIPES_DIR") ?? (existsSync(bundled) ? bundled :
     fileURLToPath(new URL("../../plugins/aem-page-builder/recipes/", import.meta.url)));
   return {
-    target: instance("AEM", env("AEM_URL", "http://localhost:4502")!),
+    target: {
+      ...instance("AEM", env("AEM_URL", "http://localhost:4502")!),
+      readConcurrency: /^[1-4]$/.test(reads) ? Number(reads) : 1,
+    },
     source: sourceUrl ? instance("AEM_SOURCE", sourceUrl) : undefined,
     allowedRoots: (env("AEM_ALLOWED_ROOTS", "") || "")
       .split(",")

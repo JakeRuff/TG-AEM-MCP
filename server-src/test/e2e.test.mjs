@@ -577,6 +577,40 @@ test("preview edits stay in isolated captures", { skip: !process.env.AEM_CHROME_
   }
 });
 
+test("compact renders keep baseline and preview PNGs with only wrapper metrics", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  page.testHtml = '<section style="width:80px;height:40px;background:red"><div><span></span></div></section>';
+  const render = async options => {
+    const result = await client.callTool({ name: "aem_render", arguments: {
+      page: PAGE, selector: "section", widths: [390], includeBaseline: true,
+      preview: [{ selector: "section", styles: { "background-color": "blue" } }], ...options,
+    } });
+    assert.ok(!result.isError, result.content[0].text);
+    return { reports: JSON.parse(result.content[0].text), images: result.content.slice(1) };
+  };
+  try {
+    const full = await render({});
+    const compact = await render({ compact: true });
+    const summary = await render({ compact: true, summaryOnly: true });
+    assert.deepEqual(full.reports.map(r => r.metrics.map(m => m.tag)), [
+      ["SECTION", "DIV", "SPAN"], ["SECTION", "DIV", "SPAN"],
+    ]);
+    assert.deepEqual(compact.reports.map(r => r.previewOnly), [false, true]);
+    assert.deepEqual(compact.reports.map(r => r.metrics), full.reports.map(r => [r.metrics[0]]));
+    assert.deepEqual(summary.reports.map(r => r.metrics), compact.reports.map(r => r.metrics));
+    assert.deepEqual(summary.images, []);
+    assert.deepEqual(compact.images.map(i => i.mimeType), ["image/png", "image/png"]);
+    assert.deepEqual(compact.images, full.images);
+    assert.notEqual(compact.images[0].data, compact.images[1].data);
+    for (const [i, report] of compact.reports.entries()) {
+      const diff = await call("aem_compare_visual", { reference: full.reports[i].captureId, actual: report.captureId });
+      assert.equal(diff.error, 0);
+    }
+  } finally {
+    delete page.testHtml;
+  }
+});
+
 test("style trials verify the section at every width and again before writing", { skip: !process.env.AEM_CHROME_PATH }, async () => {
   const page = aem.get(PAGE);
   const parent = aem.get(C);

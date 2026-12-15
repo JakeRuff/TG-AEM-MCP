@@ -1,5 +1,5 @@
 import { formScope, checkConditions, isConditionList, type Condition } from "./conditions.js";
-import { AemClient } from "./aem.js";
+import { AemClient, orderedReads } from "./aem.js";
 import { ComponentRegistry, FieldSchema } from "./dialog.js";
 import { PageContext, PolicyResolver, ResolvedPolicy } from "./policy.js";
 import { checkRte } from "./rte.js";
@@ -474,12 +474,23 @@ export async function checkReferences(aem: AemClient, sink: Sink) {
       sink.errors.push("Experience Fragment variation not found: " + path);
     }
   }
-  for (const a of new Set(sink.assets)) if (!(await aem.exists(a))) sink.errors.push(`Asset not found in DAM: ${a}`);
+  const checks = [...new Set(sink.assets)].map(path => ({ path, missing: `Asset not found in DAM: ${path}` }));
   for (const l of new Set(sink.links)) {
     if (l.startsWith("/content/")) {
       const p = l.replace(/[#?].*$/, "").replace(/\.html$/, "");
-      if (!(await aem.exists(p))) sink.errors.push(`Internal link target not found: ${l}`);
+      checks.push({ path: p, missing: `Internal link target not found: ${l}` });
     } else if (!/^(https?:|mailto:|tel:|#|\/)/i.test(l)) sink.warnings.push(`Unusual link: ${l}`);
+  }
+  // URLs with distinct queries or anchors can share a lookup, but keep each diagnostic.
+  // Never reuse results between validation passes (including preview and apply).
+  const lookups = new Map<string, Promise<boolean>>();
+  const reads = orderedReads(checks, aem.readConcurrency, ({ path }) => {
+    if (!lookups.has(path)) lookups.set(path, aem.exists(path));
+    return lookups.get(path)!;
+  });
+  for await (const [check, result] of reads) {
+    if (result.status === "rejected") throw result.reason;
+    if (!result.value) sink.errors.push(check.missing);
   }
   if (sink.spanClasses.length) sink.warnings.push(`Rich text uses span classes ${[...new Set(sink.spanClasses)].join(", ")}; confirm they exist in the served CSS (browser check).`);
 }

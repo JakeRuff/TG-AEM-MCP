@@ -364,6 +364,76 @@ test("WKND article patterns stay separate from landing templates under one root"
   assert.deepEqual(landing.matches, []);
 });
 
+test("site discovery paginates components independently of page candidates and compact output", async () => {
+  const discover = options => call("aem_discover_site", {
+    siteRoot: "/content/wknd", page: BIG_PAGE, widths: [], limit: 1, ...options,
+  });
+  const full = await discover({});
+  assert.equal(full.pages.length, 1);
+  assert.equal(full.components.length, 153);
+  assert.equal(full.nextComponentOffset, undefined);
+  assert.equal(full.page, undefined);
+  assert.ok(full.components.every(c => c.page === BIG_PAGE && c.previewUrl && c.terms));
+
+  const compact = await discover({ compact: true });
+  assert.equal(compact.page, BIG_PAGE);
+  assert.equal(compact.previewUrl, full.components[0].previewUrl);
+  assert.equal(compact.profileId, full.profileId);
+  assert.deepEqual(compact.components, full.components.map(({ section, type, styles }) => ({ section, type, styles })));
+  assert.ok(JSON.stringify(compact).length < JSON.stringify(full).length / 2);
+
+  const first = await discover({ compact: true, componentLimit: 100 });
+  assert.equal(first.totalComponents, full.components.length);
+  assert.equal(first.componentOffset, 0);
+  assert.equal(first.nextComponentOffset, 100);
+  const last = await discover({ compact: true, componentLimit: 100, componentOffset: first.nextComponentOffset });
+  assert.equal(last.componentOffset, 100);
+  assert.equal(last.nextComponentOffset, null);
+  assert.deepEqual([...first.components, ...last.components], compact.components);
+  assert.deepEqual(last.pages, first.pages);
+
+  const detail = await discover({ componentOffset: 2, componentLimit: 3 });
+  assert.deepEqual(detail.components, full.components.slice(2, 5));
+  assert.equal(detail.nextComponentOffset, 5);
+  const empty = await discover({ compact: true, componentOffset: 153, componentLimit: 1 });
+  assert.deepEqual(empty.components, []);
+  assert.equal(empty.nextComponentOffset, null);
+  assert.equal(empty.previewUrl, compact.previewUrl);
+  for (const invalid of [{ componentLimit: 0 }, { componentOffset: -1 }, { componentOffset: 1.5 }]) {
+    assert.ok((await discover(invalid)).error);
+  }
+});
+
+test("discovery and learned search exclude object artifacts while retaining title components", async t => {
+  const scope = { siteRoot: "/content/wknd", page: PAGE };
+  const AEM_TASK_DIR = mkdtempSync(join(tmpdir(), "aem-search-"));
+  const c = await connect({ AEM_TASK_DIR });
+  t.after(() => c.close());
+  const site = await callOn(c, "aem_discover_site", { ...scope, widths: [] });
+  const section = "root/container/container";
+  const row = site.components.find(p => p.section === section);
+  assert.ok(row.terms.includes("wknd/components/title"));
+  assert.ok(site.components.every(p => !p.terms.includes("[object Object]")));
+  const heading = site.components.find(p => p.section === section + "/title");
+  assert.ok(heading.terms.includes(aem.get(MAIN + "/title")["jcr:title"]));
+
+  const learned = await callOn(c, "aem_learn_patterns", scope);
+  assert.equal(learned.learned, site.components.length);
+  const file = join(AEM_TASK_DIR, "profiles", learned.profileId + ".json");
+  const profile = JSON.parse(readFileSync(file, "utf8"));
+  assert.deepEqual(profile, site.components);
+  // Simulate a profile saved by a previous release. Searching must leave it intact.
+  profile[0].terms += " [object Object] legacykeyword";
+  const legacy = JSON.stringify(profile);
+  writeFileSync(file, legacy);
+  const find = query => callOn(c, "aem_find_similar", { ...scope, query });
+  assert.deepEqual((await find("object")).matches, []);
+  const { matches } = await find("legacykeyword");
+  assert.equal(matches[0].section, profile[0].section);
+  assert.doesNotMatch(matches[0].terms, /\[object Object\]/);
+  assert.equal(readFileSync(file, "utf8"), legacy);
+});
+
 test("learned patterns survive a renewed session cookie", async () => {
   const scope = { siteRoot: "/content/wknd", page: PAGE };
   const AEM_TASK_DIR = mkdtempSync(join(tmpdir(), "aem-mcp-"));
@@ -760,5 +830,60 @@ test("reviewed updates reject a remapped style on a later component before any P
     assert.deepEqual(aem.get(path)["cq:styleIds"], [style["cq:styleId"]]);
   } finally {
     Object.assign(styles, original);
+  }
+});
+
+test("apply rechecks a shared target removed after preview and refuses the entire build", async () => {
+  const parent = aem.get("/content/wknd/us/en");
+  const target = "/content/wknd/us/en/transient";
+  parent.transient = { "jcr:primaryType": "cq:Page" };
+  const start = aem.log.length;
+  const links = [target + ".html?preview=1", target + "#anchor"];
+  let preview;
+  try {
+    preview = await dry("root/container/container", [
+      { type: "teaser", title: "Check both", actions: links.map(link => ({ link, text: "Open" })) },
+    ]);
+    assert.ok(preview.previewId, JSON.stringify(preview));
+  } finally {
+    delete parent.transient;
+  }
+  const result = await call("aem_apply_plan", { previewId: preview.previewId, task: "default", dryRun: false });
+  for (const link of links) assert.ok(result.error?.includes("Internal link target not found: " + link), JSON.stringify(result));
+  const requests = aem.log.slice(start);
+  assert.equal(requests.filter(r => r.path === target + ".json").length, 2);
+  assert.ok(requests.every(r => r.method === "GET"));
+});
+
+test("mixed readback failures keep ordered evidence and later snapshots without repeating a write", async () => {
+  const nodes = Array.from({ length: 6 }, (_, i) => ({ name: "parallel_" + i, title: "Title " + i, type: "title" }));
+  const paths = nodes.map(n => MAIN + "/" + n.name);
+  const start = aem.log.length;
+  aem.faults.failedPath = paths[1] + ".infinity.json";
+  aem.faults.beforeGet = async path => {
+    if (path === paths[0] + ".infinity.json") {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      aem.get(paths[0])["jcr:title"] = "Changed by another author";
+    }
+    if (path === paths[2] + ".infinity.json") delete aem.get(MAIN)[nodes[2].name];
+  };
+  try {
+    const result = await write("root/container/container", nodes);
+    assert.equal(result.written, true);
+    assert.equal(result.readback.ok, false);
+    const receipt = JSON.parse(readFileSync(result.receipt.file, "utf8"));
+    assert.deepEqual(receipt.readback, result.readback);
+    assert.deepEqual(receipt.nodes.map(n => n.path), paths);
+    assert.deepEqual(receipt.nodes.map(n => n.status), ["created", "unknown", "missing", "created", "created", "created"]);
+    assert.equal(receipt.nodes[5].snapshot["jcr:title"], nodes[5].title);
+    const errors = result.readback.mismatches;
+    assert.match(errors[0], /parallel_0@jcr:title.*Changed by another author/);
+    assert.match(errors[1], /parallel_1: not readable.*500/);
+    assert.match(errors[2], /parallel_2: not readable.*Not found/);
+    assert.match(errors[3], /expected order/);
+    assert.deepEqual(aem.log.slice(start).filter(r => r.method === "POST").map(r => r.path), [MAIN]);
+  } finally {
+    delete aem.faults.beforeGet;
+    delete aem.faults.failedPath;
   }
 });
