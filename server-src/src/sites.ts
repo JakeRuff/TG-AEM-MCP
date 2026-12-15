@@ -6,7 +6,7 @@ import { AemClient } from "./aem.js";
 import { Builder, rows } from "./build.js";
 import { ComponentRegistry } from "./dialog.js";
 import { Visual } from "./visual.js";
-import { getDeep, PlanComponent, responsiveGrid } from "./plan.js";
+import { collectIds, getDeep, PlanComponent, responsiveGrid } from "./plan.js";
 import { PageContext, PolicyResolver } from "./policy.js";
 
 export const pagePath = z.string().regex(/^\/content\/[^?#%\\]+$/).refine(path =>
@@ -18,19 +18,6 @@ type Scope = { siteRoot: string; page: string };
 type Sample = { page: string; section: string; selector: string; width: number };
 type Pattern = { verifiedGain?: number; samples?: { width: number; captureId: string; selector: string; metrics?: unknown }[]; page: string; section: string; type: string; styles: string[]; terms: string; previewUrl: string };
 const hash = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
-
-// A legacy page can contain duplicate authored IDs, even if only one is rendered.
-function uniqueHtmlId(content: unknown, id: unknown) {
-  if (typeof id !== "string" || !id.trim()) return;
-  let count = 0;
-  function visit(node: unknown) {
-    if (count > 1 || !node || typeof node !== "object" || Array.isArray(node)) return;
-    if ("id" in node && node.id === id) count++;
-    for (const child of Object.values(node)) visit(child);
-  }
-  visit(content);
-  return count === 1 ? id : undefined;
-}
 
 function copyGrid(grid: any, rel: string, omissions: string[]) {
   if (!grid || typeof grid !== "object" || Array.isArray(grid)) return;
@@ -60,14 +47,23 @@ export class Sites {
   constructor(private client: AemClient, private policies: PolicyResolver, private registry: ComponentRegistry,
     private builder: Builder, private directory: string, private visual: Visual) {}
 
-  async describe(ctx: PageContext, section: string) {
-    const node = getDeep(ctx.content, section) as any;
+  async describe(page: string, section: string) {
+    const path = page.replace(/\.html$/, "") + "/jcr:content/" + section;
+    const local = await this.client.getJson(path, 0).catch(error => {
+      if (error.status !== 404) throw error;
+    });
+    // Only an authored ID needs page-wide verification. In that case take both the
+    // component and its ID from the same tree, in case the node changed between reads.
+    const ctx = await this.policies.pageContext(page, local?.id ? "infinity" : 0);
+    const node = local?.id ? getDeep(ctx.content, section) : local;
     const type = node?.["sling:resourceType"];
     if (!type) throw new Error("Choose a component relative to jcr:content.");
     const policy = await this.policies.policyFor(ctx, section, type);
     const groups = this.policies.styleGroups(policy?.node);
     const ids = [node["cq:styleIds"] ?? []].flat().map(String);
-    return { type, htmlId: uniqueHtmlId(ctx.content, node.id), policy: policy?.path, groups, ids, styles: this.policies.labelsFor(groups, ids) };
+    const htmlId = typeof node.id === "string" && node.id.trim() && collectIds(ctx.content).get(node.id) === 1 ? node.id : undefined;
+    const detail = { type, htmlId, policy: policy?.path, groups, ids, styles: this.policies.labelsFor(groups, ids) };
+    return { ctx, detail };
   }
 
   private async profile({ siteRoot, page }: Scope, depth: 0 | "infinity" = "infinity") {

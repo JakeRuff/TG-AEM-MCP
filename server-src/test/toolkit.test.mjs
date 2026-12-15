@@ -83,3 +83,43 @@ test("benchmark verifies both templates before scoring even when discovery is ch
   assert.equal(pair.mcp.template, article);
   assert.deepEqual(pair.delta.errors, [{ width: 390, error: -0.25 }]);
 });
+
+test("purchase review compares authoring cost even when both crops match at both widths", async () => {
+  const siteRoot = "/content/site", page = siteRoot + "/checkout";
+  const views = [390, 1440].map(width => ({ width, figmaUrl: "https://www.figma.com/design/example/Order?node-id=1-" + width }));
+  const run = { page, seconds: 30, interventions: 0 };
+  const mcp = { ...run, section: "order", selector: ".order", requests: 6, responseBytes: 6600, unnecessaryCssRules: 0 };
+  const independent = { ...run, section: "order_copy", selector: ".copy", requests: 5, responseBytes: 1300, unnecessaryCssRules: 1 };
+  const component = (section, ...styles) => ({ section, styles });
+  const discovery = JSON.stringify({ template: "/conf/site/checkout", components: [
+    component("order"), component("order/title", "Styles / Underline"), component("order/text"), component("order/items/button", "Styles / Primary"),
+    component("order_copy"), component("order_copy/wrapper"), component("order_copy/wrapper/title", "unknown:1"),
+    component("order_copy/text"), component("order_copy/items/button", "Styles / Primary"),
+  ] });
+  const reply = value => ({ content: [{ type: "text", text: JSON.stringify(value) }] });
+  const client = { async callTool({ name, arguments: args }) {
+    switch (name) {
+      case "aem_discover_site": return reply({ resultId: "id", chunk: discovery.slice(0, 100), nextOffset: 100 });
+      case "aem_read_result":
+        assert.deepEqual(args, { resultId: "id", offset: 100 });
+        return reply({ resultId: "id", chunk: discovery.slice(100), nextOffset: null });
+      case "aem_inventory": return reply({});
+      case "aem_check_page": return reply({ ok: true });
+      case "figma_preview": return reply({ captureId: args.url });
+      case "aem_render": return reply(args.widths.map(width => ({ captureId: width })));
+      case "aem_compare_visual":
+        assert.ok(args.reference.endsWith("-" + args.actual));
+        return reply({ error: 0 });
+      default: assert.fail(name);
+    }
+  } };
+  const compare = other => benchmark(client, [{ siteRoot, views, mcp, independent: other }]);
+  await assert.rejects(compare({ ...independent, section: undefined }), /both authored sections/);
+  await assert.rejects(compare({ ...independent, section: "missing" }), /Missing authored component/);
+  const [pair] = await compare(independent);
+  assert.deepEqual(pair.delta, {
+    seconds: 0, interventions: 0, requests: 1, responseBytes: 5300, unnecessaryCssRules: -1,
+    components: -1, maxDepth: -1, policyStyles: 1, unresolvedStyles: -1,
+    errors: views.map(({ width }) => ({ width, error: 0 })),
+  });
+});

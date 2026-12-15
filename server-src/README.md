@@ -195,7 +195,9 @@ Found by running 0.2 against real dialogs, templates and pages:
 
 ## Compare live authoring runs
 
-Use a staging author with read access and Chrome. Give each agent the same mockup, content, template and time budget. Run one with MCP and one independently on separate copies. Record elapsed seconds and human interventions for each run. Repeat across brands and templates, using matching crops and one 1× Figma frame per viewport. Save a private JSON file like this example with your own paths and measurements.
+Give two fresh agents identical page copies, mockups, component sources, content and time budgets. Run one with MCP and one independently. Keep shared policies fixed. For a purchase review, ask both to author an underlined H2 “Review your order”, a paragraph “Standard plan · $24 per month”, and an editable primary link “Continue to payment” to the same destination. Check order, heading level and link separately. Do not submit a form.
+
+Score the saved outputs on a staging author with read access and Chrome. Use matching crops and one 1× Figma frame per viewport. Replace these sample paths and measurements in a private JSON file.
 
 ```json
 [{
@@ -204,11 +206,17 @@ Use a staging author with read access and Chrome. Give each agent the same mocku
     {"width": 1440, "figmaUrl": "https://www.figma.com/design/KEY/Page?node-id=1-2"},
     {"width": 390, "figmaUrl": "https://www.figma.com/design/KEY/Page?node-id=1-3"}
   ],
-  "mcp": {"page": "/content/example/a", "selector": "main", "seconds": 360, "interventions": 1},
-  "independent": {"page": "/content/example/b", "selector": "main", "seconds": 390, "interventions": 2}
+  "mcp": {"page": "/content/example/a", "selector": "main", "section": "root/main",
+    "seconds": 360, "interventions": 1, "requests": 6, "responseBytes": 6600, "aemRequests": 81, "unnecessaryCssRules": 0},
+  "independent": {"page": "/content/example/b", "selector": "main", "section": "root/main",
+    "seconds": 390, "interventions": 2, "requests": 5, "responseBytes": 1300, "aemRequests": 5, "unnecessaryCssRules": 0}
 }]
 ```
 
 Set `AEM_URL`, AEM credentials, `FIGMA_TOKEN` and optionally `AEM_CHROME_PATH` in the environment. From server-src run `npm run test:live -- /path/to/cases.json`. The bundled server starts with write roots empty, uploads and publishing disabled. It checks discovery, inventory, server rendering and screenshots. Captures stay under the task directory for a week.
 
-The report subtracts independent results from MCP results. Negative deltas favor MCP. Check each width separately and review content, accessibility, links and editability manually. Timings and interventions come from your run log. The script scores completed pages and does not launch agents. Fixture scores only validate the calculation.
+The script scores completed pages. It does not launch agents. Deltas subtract independent results from MCP results.
+
+- Supply both `section` paths relative to `jcr:content` for structure metrics. Match each to its rendered selector. The root counts as one component at depth one. Only descendants with `sling:resourceType` add to component counts and depth. `policyStyles` counts selections resolved against the fixed policies. Unknown IDs count separately. Omit both paths for visual-only comparisons.
+- Record seconds and human interventions from the run log. Optional `requests` and `responseBytes` count authoring calls and UTF-8 result text at the agent boundary (MCP tools or direct HTTP). `aemRequests` counts underlying author requests. Exclude scoring traffic. Record `unnecessaryCssRules` only after reviewing the diff for redundant rules. Omit unmeasured fields.
+- Check each width separately. Lower visual error can hide missing content or broken links. Fewer wrappers only help when author controls, accessibility and layout are preserved. Repeat across brands and templates before drawing conclusions.

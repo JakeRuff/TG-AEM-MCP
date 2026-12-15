@@ -144,6 +144,8 @@ The default inventory lists containers and allowed types. Use `types` for select
 
 Successful build and update previews return a session-local ID. After reviewing the preview, call `aem_apply_plan` with the same task, `previewId` and `dryRun: false`. The server retains the latest eight valid previews for up to ten minutes and consumes each ID on the first matching attempt. The server checks resolved parameters and prior values for all reviewed updates before writing. If a mapping changes the write, preview again. Include `expect` in the preview to check rendered markup after saving. Inspect failures and receipts before retrying. Use `full: true` for detailed reports.
 
+Reviewed builds and updates recheck selected style classes even if the policy IDs stay the same. When resuming an older batch, inspect the job first. If a styled preview is stale, preview only the remaining pages. To transfer an HTML ID, clear it first and confirm the save before assigning it elsewhere. This keeps an ID reserved if the first write fails.
+
 ### Discovery and recovery
 
 `aem_discover_site` samples typography, colors, spacing, layout and accessible width media queries in Chrome at 1440 and 390 pixels by default. Treat them as observations from the supplied page. Pass `widths: []` for repository data alone. Use `summaryOnly: true` on `aem_render` for capture IDs and wrapper metrics during repeated comparisons. Successful corrections enter the profile only after a fresh render shows improvement across the supplied views with no regression.

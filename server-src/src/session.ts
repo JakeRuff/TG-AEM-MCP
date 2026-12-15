@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Builder } from "./build.js";
-import { digest } from "./build.js";
 import type { BuildPlan } from "./plan.js";
 import type { AemClient } from "./aem.js";
 import { markupChecks, verifyMarkup } from "./markup.js";
@@ -24,7 +23,7 @@ export async function checkHtml(client: AemClient, page: string, expect?: Checks
 // One server process per connection. Never persist or transfer a pending write between sessions.
 type Pending = {
   operation: Operation; task: string; expect?: Checks; expires: number;
-  buildFingerprint?: string; updateFingerprints: string[];
+  fingerprints: string[];
 };
 export class AuthorSession {
   private pending = new Map<string, Pending>();
@@ -37,7 +36,7 @@ export class AuthorSession {
     this.refresh();
     if (item.operation.kind === "update") {
       const { page, changes } = item.operation;
-      const preflight = await this.builder.update(page, changes, { task, dryRun: true, review: { expected: item.updateFingerprints } });
+      const preflight = await this.builder.update(page, changes, { task, dryRun: true, review: { expected: item.fingerprints } });
       if (!preflight.results.every(r => r.action === "would update")) return { ...preflight, applied: false };
     }
     return this.run(item.operation, { task, full, dryRun: false, expect: item.expect }, item);
@@ -47,11 +46,11 @@ export class AuthorSession {
     const { task, dryRun, full, expect } = opts;
     if (expect) verifyMarkup("<html></html>", expect); // parse selectors before writing
     const page = op.kind === "build" ? op.plan.page : op.page;
-    const updateFingerprints: string[] = [];
+    const fingerprints: string[] = [];
+    const review = reviewed ? { expected: reviewed.fingerprints } : dryRun ? { capture: fingerprints } : undefined;
     const result = op.kind === "build"
-      ? await this.builder.build(op.plan, { task, dryRun, fingerprint: reviewed?.buildFingerprint })
-      : await this.builder.update(page, op.changes, { task, dryRun,
-          review: reviewed ? { expected: reviewed.updateFingerprints } : dryRun ? { capture: updateFingerprints } : undefined });
+      ? await this.builder.build(op.plan, { task, dryRun, review })
+      : await this.builder.update(page, op.changes, { task, dryRun, review });
     if (dryRun) {
       const valid = "valid" in result ? result.valid : "results" in result && result.results.every(r => r.action === "would update");
       if (!valid) {
@@ -64,8 +63,7 @@ export class AuthorSession {
       for (const [id, pending] of this.pending) if (pending.expires <= Date.now()) this.pending.delete(id);
       if (this.pending.size >= 8) this.pending.delete(this.pending.keys().next().value!);
       const previewId = randomUUID();
-      this.pending.set(previewId, { operation: op, task, expect, expires: Date.now() + 600000,
-        updateFingerprints, buildFingerprint: op.kind === "build" && "tree" in result ? digest([op.plan, result.tree]) : undefined });
+      this.pending.set(previewId, { operation: op, task, expect, expires: Date.now() + 600000, fingerprints });
       const next = "After review call aem_apply_plan with previewId, task and dryRun:false within 10 minutes.";
       const context = { previewId, task, next, checks: expect?.length };
       if (!full && "tree" in result) {

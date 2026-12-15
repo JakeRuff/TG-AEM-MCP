@@ -1,6 +1,6 @@
 {
   "name": "aem65-page-builder-mcp",
-  "version": "0.8.0-rc.4",
+  "version": "0.8.0-rc.5",
   "description": "Inspect, preview, author and verify native AEM 6.5 content using live components, policies and scoped changes.",
   "main": "dist/index.js",
   "scripts": {
