@@ -35,7 +35,7 @@ See [the setup and example](../INSTALL.md#site-profiles-and-visual-checks). Run 
 
 ## Working from a reference in 0.2.5
 
-- Use `figma_preview` with a Figma frame URL and `FIGMA_TOKEN` to see the rendered PNG alongside the structure from `figma_get_design`. For large designs, use a section’s `nodeId` or a lower `scale`.
+- Read Figma frames with the Figma MCP server (`figma-gateway`), not this server: `get_metadata`, `get_design_context` and `get_variable_defs` for structure and tokens, `get_screenshot` for the render. Download the screenshot PNG and register it with `aem_import_reference` to get a capture ID for visual comparison. For large designs request a section node. See `design.md`.
 - Give `aem_get_component` an `exampleRoot` such as `/content/site/en/reference` and `exampleLimit` from 1 to 5. The default returns one example from the supplied page. Without a page or explicit root the search starts at /content. Multiple examples include the original `example` and an `examples` array.
 - Use `aem_rendered_section` with a page path, CSS selector and zero-based index to compare the markup of a working section and your target. It returns server HTML with scripts, styles, templates and input values removed. Use browser tools for computed styles, screenshots and client-side interactions.
 
@@ -70,10 +70,10 @@ Migration maps preserve full text, rich-text flags and responsive settings. Buil
 - `aem_build`, `aem_update`, `aem_remove`, `aem_receipts`
 - `aem_save_evidence`
 - `aem_check_page`: server-side status and include errors, not a visual check.
-- `aem_upload_assets`, `figma_export_to_dam`: only with `AEM_ALLOW_UPLOADS=true`.
+- `aem_upload_assets`: only with `AEM_ALLOW_UPLOADS=true`. For Figma images pass the temporary URLs from the Figma MCP `download_assets` as `sourceUrl`.
 - `aem_publish`: only with `AEM_ALLOW_PUBLISH=true`.
 
-**Other:** `figma_get_design`, `legacy_fetch_page` (non-AEM or publish URLs).
+**Other:** `aem_import_reference` (register a downloaded Figma screenshot PNG as a reference capture), `legacy_fetch_page` (non-AEM or publish URLs).
 
 **Prompts:** `build_page_from_figma` and `migrate_page` walk an agent through the whole workflow, including the browser verification steps.
 
@@ -162,7 +162,6 @@ Run `npm run benchmark:build` from `server-src`. The benchmark previews and appl
 | `AEM_READ_CONCURRENCY` | 1–4 concurrent reads per validation or build readback pass. Defaults to 4. Invalid values use 1. Applies to DAM and link existence checks and verification of newly built subtrees. |
 | `AEM_TASK_DIR` | Private folder for receipts and evidence, defaults to plugin data/tasks or ~/.aem-mcp/tasks |
 | `AEM_RECIPES_DIR` | Optional explicit override for bundled guides |
-| `FIGMA_TOKEN` | Optional Figma personal access token for the REST tools |
 
 ## Check on your instance first
 
@@ -208,14 +207,14 @@ Found by running 0.2 against real dialogs, templates and pages:
 
 Give two fresh agents identical page copies, mockups, component sources, content and time budgets. Run one with MCP and one independently. Keep shared policies fixed. For a purchase review, ask both to author an underlined H2 “Review your order”, a paragraph “Standard plan · $24 per month”, and an editable primary link “Continue to payment” to the same destination. Check order, heading level and link separately. Do not submit a form.
 
-Score the saved outputs on a staging author with read access and Chrome. Use matching crops and one 1× Figma frame per viewport. Replace these sample paths and measurements in a private JSON file.
+Score the saved outputs on a staging author with read access and Chrome. Use matching crops and one 1× Figma screenshot per viewport, downloaded from the Figma MCP `get_screenshot` as a PNG. Replace these sample paths and measurements in a private JSON file.
 
 ```json
 [{
   "siteRoot": "/content/example",
   "views": [
-    {"width": 1440, "figmaUrl": "https://www.figma.com/design/KEY/Page?node-id=1-2"},
-    {"width": 390, "figmaUrl": "https://www.figma.com/design/KEY/Page?node-id=1-3"}
+    {"width": 1440, "png": "/absolute/path/to/frame-1440.png"},
+    {"width": 390, "png": "/absolute/path/to/frame-390.png"}
   ],
   "mcp": {"page": "/content/example/a", "selector": "main", "section": "root/main",
     "seconds": 360, "interventions": 1, "requests": 6, "responseBytes": 6600, "aemRequests": 81, "unnecessaryCssRules": 0},
@@ -224,7 +223,7 @@ Score the saved outputs on a staging author with read access and Chrome. Use mat
 }]
 ```
 
-Set `AEM_URL`, AEM credentials, `FIGMA_TOKEN` and optionally `AEM_CHROME_PATH` in the environment. From server-src run `npm run test:live -- /path/to/cases.json`. The bundled server starts with write roots empty, uploads and publishing disabled. It checks discovery, inventory, server rendering and screenshots. Captures stay under the task directory for a week.
+Set `AEM_URL`, AEM credentials and optionally `AEM_CHROME_PATH` in the environment. From server-src run `npm run test:live -- /path/to/cases.json`. The bundled server starts with write roots empty, uploads and publishing disabled. It checks discovery, inventory, server rendering and screenshots. Captures stay under the task directory for a week.
 
 The script scores completed pages. It does not launch agents. Deltas subtract independent results from MCP results.
 

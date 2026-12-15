@@ -15,7 +15,7 @@ const output = z.object({
 });
 const cases = z.array(z.object({
   siteRoot: z.string(), mcp: output, independent: output,
-  views: z.array(z.object({ width: z.number().int().min(240).max(2560), figmaUrl: z.string().url() })).min(1).max(5),
+  views: z.array(z.object({ width: z.number().int().min(240).max(2560), png: z.string().min(1) })).min(1).max(5),
 })).min(1);
 
 // Count only component ancestors. JCR storage paths for fields and lists can add extra segments.
@@ -82,7 +82,7 @@ export async function benchmark(client, input) {
       if (!(await call("aem_check_page", { path: page })).ok) throw new Error("Render failed for " + page);
     }
     const references = [];
-    for (const view of views) references.push((await call("figma_preview", { url: view.figmaUrl })).captureId);
+    for (const view of views) references.push((await call("aem_import_reference", { path: view.png })).captureId);
     async function score(run) {
       const { page, selector } = run;
       const shots = await call("aem_render", { page, selector, widths, summaryOnly: true });
@@ -106,8 +106,8 @@ export async function benchmark(client, input) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  if (!process.env.AEM_URL?.trim() || !process.env.FIGMA_TOKEN?.trim() || !process.argv[2])
-    throw new Error("Set AEM_URL, AEM credentials and FIGMA_TOKEN and supply a JSON file of paired outputs.");
+  if (!process.env.AEM_URL?.trim() || !process.argv[2])
+    throw new Error("Set AEM_URL and AEM credentials and supply a JSON file of paired outputs.");
   const client = new Client({ name: "authoring-benchmark", version: "1" });
   try {
     await client.connect(new StdioClientTransport({

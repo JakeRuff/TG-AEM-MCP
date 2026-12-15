@@ -13,7 +13,7 @@ export function registerPrompts(server: McpServer) {
     "build_page_from_figma",
     {
       title: "Build an AEM page from a Figma frame",
-      description: "Workflow: Figma frame → inventory → component plan → dry run → write → readback → visual verification.",
+      description: "Workflow: Figma frame (read with the Figma MCP) → inventory → component plan → dry run → write → readback → visual verification.",
       argsSchema: {
         figmaUrl: z.string().describe("Figma URL with node-id"),
         page: z.string().describe("Existing target page, or the path to create"),
@@ -23,7 +23,8 @@ export function registerPrompts(server: McpServer) {
     },
     ({ figmaUrl, page, template, task }) => workflow(
       "Build " + page + " from Figma frame " + figmaUrl + ". Task " + task +
-      (template ? ". Requested template " + template : ""), "design")
+      (template ? ". Requested template " + template : "") +
+      ". Read the frame with the Figma MCP server (figma-gateway), not this server: follow design.md", "design")
   );
 
   server.registerPrompt(

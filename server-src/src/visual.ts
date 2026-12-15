@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import puppeteer, { type ElementHandle, type Page } from "puppeteer-core";
 import { PNG } from "pngjs";
 import { z } from "zod";
+import { checkPurchaseTarget, preparePurchase } from "./purchase-preview.js";
+import type { PurchaseScenario } from "./purchase-fixtures.js";
 import { AemClient } from "./aem.js";
 
 const width = z.number().int().min(240).max(2560);
@@ -91,7 +93,7 @@ export class Visual {
 
   read(id: string) {
     const file = join(this.directory, captureId.parse(id) + ".png");
-    if (!existsSync(file)) throw Object.assign(new Error(`Capture ${id} not found. Capture again with aem_render or figma_preview.`), { code: "ENOENT" });
+    if (!existsSync(file)) throw Object.assign(new Error(`Capture ${id} not found. Capture again with aem_render or aem_import_reference.`), { code: "ENOENT" });
     const data = readFileSync(file);
     if (data.readUInt32BE(16) * data.readUInt32BE(20) > 16_000_000) throw new Error("Choose a smaller section.");
     return PNG.sync.read(data);
@@ -103,19 +105,24 @@ export class Visual {
       .find(p => p && existsSync(p));
   }
 
-  async browser<T>(page: string, run: (open: (width: number) => Promise<Page>) => Promise<T>) {
+  async browser<T>(page: string, run: (open: (width: number) => Promise<Page>) => Promise<T>, scenario?: PurchaseScenario) {
+    if (scenario) checkPurchaseTarget(this.client.cfg.url, page);
     const executablePath = this.executablePath();
     if (!executablePath) throw new Error("Set AEM_CHROME_PATH to Chrome or Chromium.");
-    const browser = await puppeteer.launch({ executablePath, headless: true });
+    // Scenario pages receive intercepted responses only. Direct connections, including
+    // from popups outside the intercepted tab, must fail closed.
+    const args = scenario ? ["--proxy-server=http://127.0.0.1:0", "--proxy-bypass-list=<-loopback>"] : [];
+    const browser = await puppeteer.launch({ executablePath, headless: true, args });
     try {
       return await run(async width => {
-        const tab = await browser.newPage();
+        const tab = scenario ? await (await browser.createBrowserContext()).newPage() : await browser.newPage();
         await tab.setCacheEnabled(false);
         const url = this.client.url(page + ".html", "wcmmode=disabled");
         const origin = new URL(url).origin;
         await tab.setBypassServiceWorker(true);
         await tab.setRequestInterception(true);
-        tab.on("request", request => {
+        const ready = scenario && await preparePurchase(tab, this.client, page, url, scenario);
+        if (!scenario) tab.on("request", request => {
           const target = new URL(request.url());
           const same = target.origin === origin;
           const blocked = (!same && request.redirectChain().length > 0) || request.method() !== "GET" || (!same && request.isNavigationRequest());
@@ -127,6 +134,7 @@ export class Visual {
         await tab.setViewport({ width, height: 900 });
         const response = await tab.goto(url, { waitUntil: "load" });
         if (!response?.ok() || response.url() !== url) throw new Error("Author preview failed or redirected. Check the session.");
+        if (ready) await ready();
         await tab.addStyleTag({ content: "*, *::before, *::after { transition: none !important; animation-play-state: paused !important; scroll-behavior: auto !important; }" });
         return tab;
       });

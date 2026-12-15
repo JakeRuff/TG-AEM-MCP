@@ -10,7 +10,7 @@ if (input?.dryRun === false) {
     message = "The operation may have partially completed. Inspect current author state and available receipts before any retry.";
   } else if (tool === "aem_publish") {
     message = "Distinguish a replication request from verified delivery. Report which was confirmed.";
-  } else if (["aem_upload_assets", "figma_export_to_dam"].includes(tool)) {
+  } else if (tool === "aem_upload_assets") {
     message = "Check each asset result including partial failures. Upload and publication have separate scopes.";
   } else if (tool === "aem_edit_node") {
     message = "Check readback, property types and the receipt. Refresh affected policy mappings before relying on them.";

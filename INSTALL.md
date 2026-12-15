@@ -44,17 +44,25 @@ Edit the file locally. This example is read-only.
 
 Use HTTPS or local HTTP. For SSO replace both basic auth fields with `AEM_COOKIE` containing your login-token cookie. Secrets in this file are plaintext. Restrict access to your account, including on Windows. Keep it out of workspaces and chat.
 
-Optional settings include `AEM_ALLOWED_ROOTS` and `AEM_NODE_ROOTS` as comma-separated paths, `AEM_ALLOW_UPLOADS` and `AEM_ALLOW_PUBLISH` as JSON booleans, `FIGMA_TOKEN` and `AEM_SOURCE_URL` with source credentials. The Codex adapter ignores inherited author credentials and write permissions. Restart Codex after changes and ask it to run `aem_info` to check the target and access.
+Optional settings include `AEM_ALLOWED_ROOTS` and `AEM_NODE_ROOTS` as comma-separated paths, `AEM_ALLOW_UPLOADS` and `AEM_ALLOW_PUBLISH` as JSON booleans, and `AEM_SOURCE_URL` with source credentials. The Codex adapter ignores inherited author credentials and write permissions. Restart Codex after changes and ask it to run `aem_info` to check the target and access.
 
 ## Shared behavior
 
-Try “Inspect the hero on /content/example/en/home. Show a tighter version at 1440 and 390 pixels without saving.” Replace the example with a page you can read. Chrome or Chromium is needed for visual checks. The Figma token and second author are optional.
+Try “Inspect the hero on /content/example/en/home. Show a tighter version at 1440 and 390 pixels without saving.” Replace the example with a page you can read. Chrome or Chromium is needed for visual checks. The second author is optional. Figma designs are read through the Figma MCP server, which you connect separately (see below).
 
 For changes, set writable paths narrowly. Direct node paths separately allow property edits on existing nodes, including shared policies. Review the dry run and verify readback and the rendered page. Publishing requires a separate request.
 
 By default each build checks up to four assets, links or saved components at once. On a busy author, set **Concurrent build reads** in Claude or `"AEM_READ_CONCURRENCY": "1"` in the private Codex profile for serial checks. Use a string from `"1"` to `"4"` and restart the server. This setting does not change write order or permissions.
 
 The server stores evidence and saved work under `CLAUDE_PLUGIN_DATA/tasks` in Claude or `PLUGIN_DATA/tasks` in Codex when available, otherwise `~/.aem-mcp/tasks`. Check the actual folder with `aem_info`. Protect it like author content. Standalone MCP and Claude can override the folder with `AEM_TASK_DIR`.
+
+## Preview a purchase journey
+
+For a synthetic visual walkthrough, ask “Preview the nine Travel Guard US purchase pages with purchase-family at 1440 and 390 pixels.” Read [preview.md](plugins/aem-page-builder/recipes/preview.md) for supported scenarios and limitations. This optional mode requires QA Author or local AEM. Chrome only receives the requested page and static presentation assets. Each page loads independently and no forms are submitted.
+
+## Figma
+
+This plugin does not read Figma itself. Connect the Zurich Figma MCP server (`figma-gateway`) once per host with the `/setup-figma-mcp` command, and authenticate it in `/mcp`. Agents then read frames with its `get_metadata`, `get_design_context`, `get_variable_defs` and `get_screenshot` tools. `aem_import_reference` turns a downloaded screenshot PNG into a capture ID for `aem_compare_visual`, `aem_auto_correct` and `aem_find_similar`. In Codex add the same Figma MCP server to its own MCP settings. The guide `design.md` describes the full read-and-compare workflow.
 
 ## Use it
 
@@ -132,7 +140,7 @@ Use Node.js 20.18.1 or newer. Visual tools launch an isolated headless Chrome or
    }
    ```
 
-3. Run `aem_find_similar` with the same root and page plus a Figma frame URL in `figmaUrl`, a keyword `query` or a `reference` capture ID from `figma_preview` or `aem_render`. Visual search ranks sampled sections by pixel difference. Use matching crop and scale. Keyword search uses authored names, types, styles, headings and child types.
+3. Run `aem_find_similar` with the same root and page plus a keyword `query` or a `reference` capture ID from `aem_render` or `aem_import_reference` (a Figma screenshot downloaded from the Figma MCP). Visual search ranks sampled sections by pixel difference. Use matching crop and scale. Keyword search uses authored names, types, styles, headings and child types.
 4. Preview `aem_clone_section` with the target page, siteRoot, reference page, relative section and destination parent. Check the proposed native tree, omitted properties, links, images and form settings. Apply the same request in this session within ten minutes. A source, destination or policy change requires a fresh preview. It reconstructs dialog fields and child components, skips HTML IDs and resolves styles under target policies. Standard responsive grid widths, offsets and behavior are copied. Check omissions for custom properties.
 5. Inspect a section with `aem_inspect_styles`. Use `aem_snapshot` for a before-image. Run `aem_render` with a unique CSS selector at the reference widths. The default widths are 1440, 768 and 390. Compare two capture IDs with `aem_compare_visual`. Zero error means identical RGBA pixels. Check the screenshots for meaningful differences.
 6. Preview `aem_auto_correct` with page, relative section, stable wrapper selector, width, reference capture ID and approved `siteRoot` (defaults to the page). Omit `candidates` to test up to 12 alternatives from verified successes and available policy groups, or supply complete style combinations. Use `compareSelector` for a wider crop that includes the wrapper when checking alignment, spacing or image placement. Automatic changes depend on the classes offered by the deployed policy. For up to three additional widths include `otherViews`, for example `[{"width":390,"reference":"<mobile capture ID>"}]`. Each width loads independently. Each trial changes browser classes locally. A candidate must not worsen any supplied view, and its total improvement must exceed a small noise threshold (`minimumGain` in the result). For automatic writes, the wrapper must expose the full component path in `data-cq-resource-path`, `data-cq-path` or `data-resource-path`, or match a unique authored HTML ID. A generic `data-path` alone is insufficient. When `previewOnly` is true, use the captures for review and verify the target before any separate edit. Otherwise, within ten minutes repeat the eligible request in this session with the winning `best.ids` as `approvedStyles` and `dryRun: false`. The preview is single-use. Check `actualViews` and `improved` after writing. A failed verification can leave the change in AEM. Inspect the update receipt before retrying. Repeat for unresolved sections as needed. The tool targets style changes only.

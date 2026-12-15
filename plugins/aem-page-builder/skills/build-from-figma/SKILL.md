@@ -10,4 +10,4 @@ When the host expands named arguments use `$figma`, `$page`, `$task`. Otherwise 
 
 Use the supplied Figma frame, target page and task ID to build native AEM content.
 
-Use aem_info and request design.md and authoring.md with aem_recipes. Follow those guides for this request. Show the dry run before applying the agreed scope and check verification.md for evidence.
+Use aem_info and request design.md and authoring.md with aem_recipes. Follow those guides for this request. Read the Figma frame with the Figma MCP server (figma-gateway) as design.md describes. This server has no Figma tools. Show the dry run before applying the agreed scope and check verification.md for evidence.

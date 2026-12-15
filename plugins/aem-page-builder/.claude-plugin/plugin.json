@@ -1,7 +1,7 @@
 {
   "name": "aem-page-builder",
   "displayName": "AEM 6.5 Page Builder",
-  "version": "0.8.0-rc.7",
+  "version": "0.8.0-rc.8",
   "description": "Inspect, preview, author and verify native AEM 6.5 content using live components, policies and scoped changes.",
   "author": { "name": "TGAEM team" },
   "keywords": ["aem", "aem-6.5", "figma", "migration", "mcp"],
@@ -79,13 +79,6 @@
       "type": "string",
       "title": "Old AEM password",
       "description": "Stored in your system's secure credential store.",
-      "sensitive": true,
-      "default": ""
-    },
-    "figma_token": {
-      "type": "string",
-      "title": "Figma access token",
-      "description": "Lets the server read Figma files directly. Not needed if you use Figma's own MCP server.",
       "sensitive": true,
       "default": ""
     }

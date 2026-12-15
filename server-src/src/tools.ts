@@ -6,8 +6,9 @@ import { Correction, correction } from "./correction.js";
 import { load } from "cheerio";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { AemClient, AemError } from "./aem.js";
 import type { Config } from "./config.js";
@@ -15,10 +16,10 @@ import { ComponentRegistry, FieldSchema } from "./dialog.js";
 import { PolicyResolver } from "./policy.js";
 import { NodeEditor, nodeChanges } from "./node-edit.js";
 import { Sites, scope, pagePath, relativePath } from "./sites.js";
+import { purchaseScenario } from "./purchase-fixtures.js";
 import { applyPreview, previewChanges, Visual, shot, widths, captureId } from "./visual.js";
 import { getDeep } from "./plan.js";
 import { Builder, digest, rows } from "./build.js";
-import { FigmaClient, parseFigmaUrl, simplify } from "./figma.js";
 import { extractLegacyPage } from "./legacy.js";
 import { mapPage } from "./migrate.js";
 import { nodeName, resourceTypes, trimJcr } from "./jcr.js";
@@ -77,7 +78,6 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
   }
   const session = new AuthorSession(builder, target, refresh);
   const editor = new NodeEditor(new AemClient(cfg.target, { allowedRoots: cfg.nodeRoots }), builder, refresh);
-  const figma = new FigmaClient(cfg.figmaToken);
   const pick = (i: "target" | "source") => {
     if (i === "source") {
       if (!source) throw new Error("No source AEM configured. Set AEM_SOURCE_URL and its credentials.");
@@ -186,26 +186,36 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       samples: z.array(z.object({ ...section, selector: z.string().min(1), width: shot.width })).max(10).default([]) },
   }, wrap((args: Parameters<Sites["learn"]>[0]) => sites.learn(args)));
 
-  const previewFrame = async (url: string, nodeId?: string, scale = 1) => {
-    const parsed = parseFigmaUrl(url);
-    const id = nodeId ?? parsed.nodeId;
-    if (!id) throw new Error("Choose a frame or section with nodeId or a node-id URL.");
-    const images = await figma.imageUrls(parsed.fileKey, [id], "png", scale);
-    if (!images[id]) throw new Error(`Figma could not render ${id}. Choose a visible section.`);
-    const { data } = await figma.download(images[id]);
-    if (data.length > 4_000_000) throw new Error("Preview exceeds 4 MB. Choose a smaller section or lower scale.");
-    if (!Buffer.from(data.subarray(0, 8)).equals(Buffer.from("89504e470d0a1a0a", "hex"))) throw new Error("Figma returned an invalid PNG.");
-    return { data, captureId: visual.save(data) };
+  // Figma designs are read through the Figma MCP server (get_screenshot). The PNG it returns is downloaded to
+  // disk and registered here so the same-scale comparison tools can use it as a reference capture.
+  const referenceRoots = () => [cfg.taskDir, tmpdir(), process.cwd()].flatMap(dir => {
+    try { return [realpathSync(dir)]; } catch { return []; }
+  });
+  const importReference = (path: string) => {
+    if (!isAbsolute(path)) throw new Error("Use the absolute path of the downloaded PNG.");
+    let file: string;
+    try { file = realpathSync(resolve(path)); } catch { throw new Error(`File not found: ${path}`); }
+    if (!referenceRoots().some(root => file === root || file.startsWith(root + sep)))
+      throw new Error("Save the PNG in the task folder, the temp directory or the project, then import it.");
+    if (!statSync(file).isFile()) throw new Error("Expected a PNG file.");
+    const data = new Uint8Array(readFileSync(file));
+    if (data.length > 4_000_000) throw new Error("Reference exceeds 4 MB. Request a smaller section or a lower maxDimension.");
+    if (data.length < 24 || !Buffer.from(data.subarray(0, 8)).equals(Buffer.from("89504e470d0a1a0a", "hex"))) throw new Error("Expected a PNG file.");
+    const view = Buffer.from(data.subarray(16, 24));
+    const size = { width: view.readUInt32BE(0), height: view.readUInt32BE(4) };
+    if (size.width * size.height > 16_000_000) throw new Error("Choose a smaller section.");
+    return { captureId: visual.save(data), ...size };
   };
 
+  server.registerTool("aem_import_reference", {
+    description: "Register a PNG downloaded from the Figma MCP (get_screenshot) as a reference capture ID for aem_compare_visual, aem_auto_correct and aem_find_similar. The file must be an absolute path in the task folder, temp directory or project.",
+    inputSchema: { path: z.string().min(1).describe("Absolute path of the downloaded PNG") },
+  }, wrap(async ({ path }: { path: string }) => importReference(path)));
+
   server.registerTool("aem_find_similar", {
-    description: "Search learned sections in this site and template by keyword, Figma frame URL or reference capture ID.",
-    inputSchema: { ...scope, query: z.string().default(""), figmaUrl: z.string().optional(), reference: captureId.optional(), limit: z.number().int().min(1).max(20).default(5) },
-  }, wrap(async (args: Parameters<Sites["find"]>[0] & { figmaUrl?: string }) => {
-    if (args.figmaUrl && args.reference) throw new Error("Choose figmaUrl or reference.");
-    const reference = args.figmaUrl ? (await previewFrame(args.figmaUrl)).captureId : args.reference;
-    return { ...await sites.find({ ...args, reference }), reference };
-  }));
+    description: "Search learned sections in this site and template by keyword or reference capture ID (from aem_render or aem_import_reference).",
+    inputSchema: { ...scope, query: z.string().default(""), reference: captureId.optional(), limit: z.number().int().min(1).max(20).default(5) },
+  }, wrap((args: Parameters<Sites["find"]>[0]) => sites.find(args)));
 
   server.registerTool("aem_clone_section", {
     description: "Rebuild a native section under page/parent. Override root fields only. Review the tree, grid, omissions, links and assets. Repeat approved inputs within ten minutes.",
@@ -217,11 +227,12 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
     description: "Capture a unique wrapper in isolated Chrome. Optional preview edits affect only the capture. Use atWidths for responsive variants, open for native details, plain leaf text and kebab-case CSS. includeBaseline pairs original and proposed PNGs in report order.",
     inputSchema: {
       page: pagePath, selector: shot.selector, widths, preview: previewChanges.optional(),
+      purchaseScenario: purchaseScenario.optional().describe("Synthetic Travel Guard US purchase journey, QA Author or local. See preview.md."),
       includeBaseline: z.boolean().default(false),
       compact: z.boolean().default(false).describe("Keep PNGs and capture IDs with wrapper metrics only."),
       summaryOnly: z.boolean().default(false).describe("Return capture IDs and wrapper metrics without PNG payloads."),
     },
-  }, async ({ page, selector, widths, compact, summaryOnly, preview, includeBaseline }) => {
+  }, async ({ page, selector, widths, compact, summaryOnly, preview, includeBaseline, purchaseScenario: scenario }) => {
     try {
       if (includeBaseline && !preview) throw new Error("includeBaseline requires preview edits.");
       if (preview?.some(edit => edit.atWidths?.some(w => !widths.includes(w))))
@@ -234,7 +245,15 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
           const edits = preview?.filter(edit => !edit.atWidths || edit.atWidths.includes(width)) ?? [];
           const capture = async (previewOnly: boolean) => {
             const { data, ...report } = await visual.capture(tab, selector, compact || summaryOnly ? 1 : undefined);
-            reports.push({ ...report, previewOnly, captureId: visual.save(data) });
+            const warnings = scenario && await tab.evaluate(() => {
+              const icons = Array.from(document.fonts).some(font => font.family.includes("Material Symbols") && font.status === "loaded");
+              return icons ? [] : ["Material Symbols unavailable. Some icons may display as text in this isolated preview."];
+            });
+            if (warnings && page.endsWith("/payment")) warnings.push("Layout only. Payment services are offline.");
+            if (warnings && page.endsWith("/policy-documentation")) warnings.push("Document delivery is offline.");
+            if (warnings && page.endsWith("/confirmation")) warnings.push("Synthetic example only. No policy was issued.");
+            reports.push({ ...report, previewOnly, ...(scenario ? { purchaseScenario: scenario, synthetic: true, warnings } : {}),
+              captureId: visual.save(data) });
             if (!summaryOnly) images.push({ type: "image", mimeType: "image/png", data: Buffer.from(data).toString("base64") });
           };
           if (includeBaseline && edits.length) await capture(false);
@@ -243,12 +262,12 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
           await tab.close();
         }
         return { content: [{ type: "text" as const, text: JSON.stringify(reports) }, ...images] };
-      });
+      }, scenario);
     } catch (error) { return fail(error); }
   });
 
   server.registerTool("aem_compare_visual", {
-    description: "Compare two same-scale PNG capture IDs from figma_preview or aem_render. Lower error is better. Size differences count as mismatches.",
+    description: "Compare two same-scale PNG capture IDs from aem_import_reference or aem_render. Lower error is better. Size differences count as mismatches.",
     inputSchema: { reference: captureId, actual: captureId },
   }, wrap(async ({ reference, actual }: { reference: string; actual: string }) => visual.compare(reference, actual)));
 
@@ -332,7 +351,6 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       return {
         target: await check(target),
         source: await check(source),
-        figma: cfg.figmaToken ? "REST token set" : "optional token absent",
         certificates: tlsStatus,
         browser: visual.executablePath() ?? "Set AEM_CHROME_PATH or use an available external browser for visual checks.",
         recipesAvailable: !!cfg.recipesDir && existsSync(cfg.recipesDir),
@@ -867,85 +885,6 @@ export function registerTools(server: McpServer, cfg: Config, tlsStatus = "defau
       if (dryRun) return { dryRun: true, would: action, path };
       await target.postForm("/bin/replicate.json", { cmd: action, path });
       return { done: action, path };
-    })
-  );
-
-  // ------------------------------------------------------------------ figma (REST)
-
-  server.registerTool(
-    "figma_preview",
-    {
-      title: "View the rendered Figma frame or section",
-      description: "Return a PNG directly to the agent for visual comparison. Use a section node ID for large designs. Requires FIGMA_TOKEN.",
-      inputSchema: { url: z.string(), nodeId: z.string().optional(), scale: z.number().min(0.1).max(2).default(1) },
-    },
-    async ({ url, nodeId, scale }) => {
-      try {
-        const { data, captureId } = await previewFrame(url, nodeId, scale);
-        return { content: [{ type: "image" as const, mimeType: "image/png", data: Buffer.from(data).toString("base64") }, { type: "text" as const, text: JSON.stringify({ captureId, scale }) }] };
-      } catch (error) {
-        return fail(error);
-      }
-    }
-  );
-
-  server.registerTool(
-    "figma_get_design",
-    {
-      title: "Read a Figma frame (REST)",
-      description:
-        "Read a Figma node through the REST API as a compact tree: instances with variant props, text and typography, parent-relative x/y offsets, sizing, auto-layout alignment, gaps/padding, fills, strokes, radii, sizes. Without node-id lists pages and top-level frames.",
-      inputSchema: { url: z.string(), nodeId: z.string().optional(), maxDepth: z.number().int().min(1).max(20).default(10), task: taskArg.optional() },
-    },
-    wrap(async ({ url, nodeId, maxDepth, task }: { url: string; nodeId?: string; maxDepth: number; task?: string }) => {
-      const parsed = parseFigmaUrl(url);
-      const id = nodeId ?? parsed.nodeId;
-      if (!id) {
-        const f = await figma.file(parsed.fileKey, 2);
-        return { file: f.name, pages: (f.document?.children ?? []).map((p: any) => ({ id: p.id, name: p.name, frames: (p.children ?? []).map((c: any) => ({ id: c.id, name: c.name, type: c.type })) })) };
-      }
-      const r = await figma.nodes(parsed.fileKey, [id]);
-      const n = r.nodes?.[id];
-      if (!n) throw new Error(`Node ${id} not found`);
-      const out: any = { fileKey: parsed.fileKey, node: simplify(n.document, n.components ?? {}, 0, maxDepth) };
-      if (task) out.savedTo = builder.saveEvidence(task, `figma-${id.replace(/:/g, "-")}.json`, out.node);
-      return out;
-    })
-  );
-
-  server.registerTool(
-    "figma_export_to_dam",
-    {
-      title: "Export Figma layers to DAM",
-      description: "Render Figma nodes and upload them to the DAM. Requires AEM_ALLOW_UPLOADS=true and uploads in scope. Dry run by default.",
-      inputSchema: {
-        url: z.string(),
-        nodes: z.array(z.object({ id: z.string(), fileName: z.string() })).min(1).max(30),
-        folder: z.string(),
-        format: z.enum(["png", "jpg", "svg"]).default("png"),
-        scale: z.number().min(0.5).max(4).default(2),
-        overwrite: z.boolean().default(false),
-        dryRun: dryRunArg,
-      },
-    },
-    wrap(async ({ url, nodes, folder, format, scale, overwrite, dryRun }: any) => {
-      if (!cfg.allowUploads) throw new AemError("Uploads are disabled (AEM_ALLOW_UPLOADS is not true).");
-      const { fileKey } = parseFigmaUrl(url);
-      const urls = await figma.imageUrls(fileKey, nodes.map((n: any) => n.id), format, scale);
-      const out: any[] = [];
-      for (const n of nodes) {
-        if (!urls[n.id]) {
-          out.push({ id: n.id, error: "Figma could not render this node" });
-          continue;
-        }
-        const fileName = n.fileName.toLowerCase().endsWith(`.${format}`) ? n.fileName : `${n.fileName}.${format}`;
-        try {
-          out.push({ id: n.id, ...(await uploadOne(target, folder, { sourceUrl: urls[n.id]!, fileName }, overwrite, dryRun)) });
-        } catch (e: any) {
-          out.push({ id: n.id, error: e.message });
-        }
-      }
-      return { dryRun, results: out };
     })
   );
 
