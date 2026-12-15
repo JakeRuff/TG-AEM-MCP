@@ -105,11 +105,14 @@ for (const host of ["claude", "codex"]) test(host + " plugin runs independently 
   const prefix = codex ? "mcp__aem__" : "mcp__plugin_aem-page-builder_aem__";
   const reviewer = readFileSync(join(plugin, "agents/aem-reviewer.md"), "utf8");
   const allowed = reviewer.match(/^tools: (.+)$/m)[1].split(", ");
-  if (!codex) for (const tool of allowed) {
-    assert.ok(tool.startsWith(prefix));
-    const entry = tools.find(t => prefix + t.name === tool);
-    assert.ok(entry, tool);
-    assert.ok(!entry.inputSchema.properties?.dryRun);
+  if (!codex) {
+    assert.ok(allowed.includes(prefix + "aem_get_page"), "Reviewer needs the authored subtree");
+    for (const tool of allowed) {
+      assert.ok(tool.startsWith(prefix));
+      const entry = tools.find(t => prefix + t.name === tool);
+      assert.ok(entry, tool);
+      assert.ok(!entry.inputSchema.properties?.dryRun);
+    }
   }
   const { hooks } = read(codex ? "hooks/codex.json" : "hooks/hooks.json");
   for (const event of codex ? ["PostToolUse"] : ["PostToolUse", "PostToolUseFailure"]) {
