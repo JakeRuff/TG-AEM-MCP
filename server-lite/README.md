@@ -9,11 +9,12 @@ Source and tests for the experimental `aem-lite` plugin. The plugin runs one bun
 | `src/tools.ts` | The whole tool surface: eight tools, the preview store and the apply step. Start here |
 | `src/content.ts` | Pages, templates, assets, served markup, create page, undo, publish |
 | `src/inventory.ts` | Containers, allowed types, fields and styles of a page |
-| `src/xf.ts` | Experience Fragments, page properties, export to Adobe Target |
+| `src/xf.ts` | Experience Fragments, page properties, Adobe Target settings and export |
+| `src/arrange.ts` | Move and remove a component with Sling's own operations, and undo for both |
 | `src/visual.ts`, `sites.ts`, `correction.ts` | Screenshots and mockups, site profiles and find-similar, style tuning |
 | `src/plan.ts`, `build.ts`, `dialog.ts`, `policy.ts`, `session.ts` and the rest | The validation and write logic, carried over from `server-src` with the dropped features removed |
 
-`tools.ts`, `content.ts`, `inventory.ts` and `index.ts` are new. `xf.ts` was written for this plugin. The other modules are the proven core of the original server.
+`tools.ts`, `content.ts`, `inventory.ts` and `index.ts` are new. `xf.ts` and `arrange.ts` were written for this plugin. The other modules are the proven core of the original server.
 
 ## Rules that keep it small
 

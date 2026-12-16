@@ -19,10 +19,12 @@ Use one task ID for the whole job.
 
 - New components in a container: add (page, parent, components).
 - Fields or styles of existing components: change. Each field needs the value stored now as expected and the new value.
+- An existing component to another place: move (page, section). parent is the destination container; options before names the sibling it goes in front of, otherwise it goes last. With only options before it is reordered in its own container. The preview refuses a container that does not allow the component.
+- An existing component deleted: remove (page, section). Everything inside it goes too; the preview says how much. Use it for a duplicate or a leftover, never to clear the way for a rebuild the user did not ask for.
 - A section from another page on the same template: copy (page, from, section, parent). Check what the preview leaves out. options fields overrides values on the section root.
 - A new page: create_page (parent, title, template). Find the template with aem_find templates.
 - Experience Fragments, properties and Adobe Target: fragments.md.
-- Undo an add or a change: undo with the receiptId from aem_read view receipts.
+- Undo an add, change, move or remove: undo with the receiptId from aem_read view receipts.
 
 Keep publishing and Target exports as separate steps with their own approval.
 

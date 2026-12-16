@@ -1,7 +1,7 @@
 {
   "name": "aem-lite",
   "displayName": "AEM Lite (experimental)",
-  "version": "0.1.0-exp.1",
+  "version": "0.1.0-exp.2",
   "description": "Experimental lean AEM 6.5 authoring: eight tools, one preview-then-apply write path. Pages, Experience Fragments, properties, screenshots and export to Adobe Target.",
   "author": {
     "name": "TGAEM team"
