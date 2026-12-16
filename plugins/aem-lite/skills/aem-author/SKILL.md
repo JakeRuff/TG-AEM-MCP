@@ -1,6 +1,6 @@
 ---
 name: aem-author
-description: Author AEM 6.5 content - add, change, copy or undo page components, create pages and Experience Fragments, edit page properties, publish, export a fragment to Adobe Target, or recover an interrupted write.
+description: Author AEM 6.5 content - add, change, move, remove, copy or undo page components, create pages and Experience Fragments, edit page properties, publish, export a fragment to Adobe Target, or recover an interrupted write.
 ---
 
 1. Call aem_info. If target is not ok, stop and report it. If the page is outside writableRoots, the job is read-only: inspect and report.

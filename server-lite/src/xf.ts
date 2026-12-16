@@ -69,6 +69,21 @@ export class Fragments {
     return Object.keys(found).length ? { ...found, inheritedFrom: from } : null;
   }
 
+  /**
+   * The Adobe Target settings of a fragment that already exports, to give another fragment the same.
+   * Read from the fragment and its folders, never from a variation: a variation carries the record of
+   * its own export, which must not be copied.
+   */
+  async targetSettingsOf(source: string, destination: string) {
+    const kind = async (page: string) => (await this.content(page))?.["cq:xfVariantType"] ? "variation" : "other";
+    if (await kind(destination) === "variation") throw new AemError(`Target settings belong on the fragment or its folder, not on a variation. Use ${destination.slice(0, destination.lastIndexOf("/"))}.`);
+    const from = await kind(source) === "variation" ? source.slice(0, source.lastIndexOf("/")) : source;
+    const found = await this.targetSettings(from);
+    const settings = Object.fromEntries(Object.entries(found ?? {}).filter(([key]) => key !== "inheritedFrom" && !/offer|exported|lastExport|exportDate|exportTime/i.test(key)));
+    if (!Object.keys(settings).length) throw new AemError(`No Adobe Target settings found on ${from} or its folders.`);
+    return settings as Record<string, string | number | boolean | string[]>;
+  }
+
   /** Change page or fragment properties: a reviewed diff on jcr:content, with a receipt. */
   async setProperties(args: { page: string; task: string; set: Record<string, string | number | boolean | string[]>; dryRun: boolean; previewId?: string }) {
     const jc = await this.content(args.page);

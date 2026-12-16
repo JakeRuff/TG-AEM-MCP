@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { AemClient, AemError } from "./aem.js";
+import { Arrange } from "./arrange.js";
 import { Builder } from "./build.js";
 import { Config } from "./config.js";
 import { Content } from "./content.js";
@@ -76,6 +77,8 @@ const AFTER: Record<string, string> = {
   create_xf: "Run aem_inventory on the new variation, then add components with aem_write add.",
   export_target: "Confirm the offer in Adobe Target before building an activity on it. Target can take up to ten minutes to list it. After later content changes export again with options {action:'update'}.",
   undo: "Read the page to confirm what was restored or removed.",
+  remove: "Check the page still renders and works without it. aem_write undo with the receipt id puts it back.",
+  move: "Read the destination container to confirm the order, and check the page renders. aem_write undo with the receipt id moves it back.",
 };
 const VERIFY = "Verify now: aem_check with expect, then aem_visual at the agreed widths without preview. Report what you could not verify.";
 
@@ -105,7 +108,8 @@ export function registerTools(server: McpServer, cfg: Config) {
   const sites = new Sites(aem, policies, registry, builder, cfg.taskDir, visual);
   visual.keep = () => sites.referencedCaptures();
   const corrector = new Correction(visual, sites, policies, builder);
-  const content = new Content(aem, builder, cfg.allowPublish);
+  const arrange = new Arrange(aem, builder, registry, policies);
+  const content = new Content(aem, builder, arrange, cfg.allowPublish);
   const fragments = new Fragments(aem, builder, registry, new NodeEditor(aem, builder, refresh), cfg.allowTargetExport);
 
   // ------------------------------------------------------------------ results
@@ -250,7 +254,7 @@ export function registerTools(server: McpServer, cfg: Config) {
     const clean = result && typeof result === "object" && result.valid !== false && result.previewOnly !== true &&
       !(Array.isArray(result.errors) && result.errors.length) &&
       !(items?.length && !items.every(item => !item?.error && !["refused", "skipped"].includes(item?.action)));
-    const { previewId: _own, next: _next, dryRun: _dry, expiresAt: _expires, ...rest } = prune(result ?? {});
+    const { previewId: _own, next: _next, dryRun: _dry, expiresAt: _expires, fingerprint: _print, ...rest } = prune(result ?? {});
     if (!clean) return { ...rest, applied: false, next: "Nothing was written and this cannot be applied. Fix every reported item, then call aem_write again." };
     for (const [key, value] of previews) if (value.expires <= Date.now()) previews.delete(key);
     if (previews.size >= 16) previews.delete(previews.keys().next().value!);
@@ -275,13 +279,15 @@ export function registerTools(server: McpServer, cfg: Config) {
     "Preview a change. Never writes: a clean preview returns a previewId for aem_apply. action and what it needs: " +
     "add (page, parent, components) new components in a container. " +
     "change (page, changes) fields or styles of existing components. " +
+    "move (page, section; parent and/or options.before) an existing component to another container or position. " +
+    "remove (page, section) an existing component and what is inside it. " +
     "copy (page, from, section, parent) a section from a page on the same template. " +
     "create_page (parent, title, template). " +
     "create_xf (parent, title, template): under a folder a new Experience Fragment with its master variation, under an existing fragment one more variation. " +
-    "properties (page, set) page or Experience Fragment properties. " +
+    "properties (page, set) page or Experience Fragment properties; options.targetFrom copies the Adobe Target settings of a fragment that already exports. " +
     "undo (receiptId). publish (page). export_target (page): a web variation to Adobe Target.",
     {
-      action: z.enum(["add", "change", "copy", "create_page", "create_xf", "properties", "undo", "publish", "export_target"]),
+      action: z.enum(["add", "change", "move", "remove", "copy", "create_page", "create_xf", "properties", "undo", "publish", "export_target"]),
       task: z.string().default("default").describe("One short ID per job, the same in every call"),
       page: anyPage.optional(), parent: z.string().optional().describe("Container below jcr:content, or the parent page or folder"),
       components: z.array(component).optional().describe("e.g. [{type:'title', name:'intro', fields:{'jcr:title':'Welcome'}, styles:['Underline']}]"),
@@ -291,7 +297,7 @@ export function registerTools(server: McpServer, cfg: Config) {
       from: z.string().optional().describe("copy: the page that holds the section"), section: z.string().optional(),
       receiptId: z.string().optional(),
       expect: z.array(z.record(z.string(), z.any())).optional().describe("add, change: assertions to check after applying, as in aem_check"),
-      options: options.describe("Rare extras: {position}, {full:true} for compiled values, {fields} for copy, {action:'update'|'delete'} for export_target, {action:'Deactivate'} for publish"),
+      options: options.describe("Rare extras: {position}, {before: sibling} for move, {targetFrom: fragment} for properties, {full:true} for compiled values, {fields} for copy, {action:'update'|'delete'} for export_target, {action:'Deactivate'} for publish"),
     },
     async (a) => {
       const { action, task, options = {} } = a;
@@ -309,6 +315,19 @@ export function registerTools(server: McpServer, cfg: Config) {
           }
           const result: any = await session.run(operation, { task, dryRun: true, expect, full: options.full });
           return offer(action, result, () => session.apply(result.previewId, task, false), a.page, result.previewId);
+        }
+        case "move":
+        case "remove": {
+          need(`aem_write ${action}`, a, "page", "section");
+          const args = { page: check(pagePath, a.page, "page"), section: check(relativePath, a.section, "section"), task };
+          if (action === "remove") {
+            const shown: any = await arrange.remove({ ...args, dryRun: true });
+            return offer(action, shown, () => arrange.remove({ ...args, dryRun: false, expected: shown.fingerprint }), args.page);
+          }
+          const to = { ...args, parent: a.parent === undefined ? undefined : check(relativePath, a.parent, "parent"), before: options.before };
+          if (to.parent === undefined && !to.before) throw new AemError("aem_write move needs parent (the destination container), options.before (a sibling to place it before), or both.");
+          const shown: any = await arrange.move({ ...to, dryRun: true });
+          return offer(action, shown, () => arrange.move({ ...to, dryRun: false, expected: shown.fingerprint }), args.page);
         }
         case "copy": {
           need("aem_write copy", a, "page", "from", "section", "parent");
@@ -328,8 +347,10 @@ export function registerTools(server: McpServer, cfg: Config) {
           return offer(action, await fragments.create({ ...args, dryRun: true }), () => fragments.create({ ...args, dryRun: false }));
         }
         case "properties": {
-          need("aem_write properties", a, "page", "set");
-          const args = { page: check(pagePath, a.page, "page"), set: check(nodeChanges, a.set, "set"), task };
+          const page = check(pagePath, a.page ?? "", "page");
+          const copied = options.targetFrom ? await fragments.targetSettingsOf(check(pagePath, options.targetFrom, "options.targetFrom"), page) : {};
+          if (!options.targetFrom) need("aem_write properties", a, "page", "set");
+          const args = { page, set: check(nodeChanges, { ...copied, ...a.set }, "set"), task };
           const result: any = await fragments.setProperties({ ...args, dryRun: true });
           return offer(action, result, () => fragments.setProperties({ ...args, dryRun: false, previewId: result.previewId }), args.page);
         }
@@ -365,7 +386,7 @@ export function registerTools(server: McpServer, cfg: Config) {
       if (!stored) return { ...rest, applied: false, next: "Not everything was written. Read aem_read view receipts and the page before doing anything else. Do not retry blindly." };
       // Save a round trip: a page write comes back with the server-rendered check already done.
       let checked: unknown;
-      if (entry.page && ["add", "change", "copy", "properties"].includes(entry.action)) {
+      if (entry.page && ["add", "change", "move", "remove", "copy", "properties"].includes(entry.action)) {
         checked = await checkHtml(aem, entry.page).then(({ status, ok, errors }) => prune({ status, ok, errors })).catch(error => ({ notChecked: String(error?.message ?? error) }));
       }
       return { ...rest, applied: true, check: checked, next: AFTER[entry.action] ?? VERIFY };

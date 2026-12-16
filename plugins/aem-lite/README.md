@@ -28,13 +28,13 @@ Use one of the two plugins at a time. With both enabled the agent sees two sets 
 
 Every change has the same two steps. `aem_write` returns a preview and a `previewId`. After you approve, `aem_apply` writes it, reads it back, saves a receipt and checks the page. A preview works once, for ten minutes, and is refused if the content changed in between. No tool can write without a preview.
 
-`aem_write` can add components, change them, copy a section, create a page, create an Experience Fragment or a variation, change page and fragment properties, undo an earlier add or change, publish, and export a variation to Adobe Target.
+`aem_write` can add components, change them, move or remove one, copy a section, create a page, create an Experience Fragment or a variation, change page and fragment properties (including copying the Adobe Target settings of a fragment that already exports), undo an earlier add, change, move or remove, publish, and export a variation to Adobe Target.
 
 ## Skills
 
 | Skill | Use it to |
 | --- | --- |
-| `aem-author` | Add, change, copy or undo content, create pages and Experience Fragments, edit properties, publish, export to Adobe Target |
+| `aem-author` | Add, change, move, remove, copy or undo content, create pages and Experience Fragments, edit properties, publish, export to Adobe Target |
 | `aem-inspect` | Critique a design, mock up without saving, trace styles, troubleshoot, verify saved changes. Read-only |
 | `build-from-figma` | Build a page or fragment variation from a Figma frame |
 | `check-setup` | Check connection and permissions |
@@ -61,4 +61,6 @@ Nothing here has run against a real author. Check these once on QA:
 
 1. Add a three-component plan to a sandbox page and confirm the nodes, their order and the receipt.
 2. Create an Experience Fragment in a sandbox folder and confirm the console lists its master variation and the Experience Fragment component can pick it.
-3. Export one variation from the AEM console with the browser's network panel open, and compare the request with the one this plugin sends (`path` and `action` to `/libs/cq/experience-fragments/content/commons/targetexporter.html`). Adobe does not document those fields.
+3. Move a component to another container and remove one on a sandbox page, then undo both. Removal also asks AEM for a page version (`createVersion`); if the result says none was saved, the receipt is the only copy.
+4. Copy the Adobe Target settings from a fragment that exports to a new one (`options.targetFrom`) and compare the new fragment's Cloud Services tab with the original's.
+5. Export one variation from the AEM console with the browser's network panel open, and compare the request with the one this plugin sends (`path` and `action` to `/libs/cq/experience-fragments/content/commons/targetexporter.html`). Adobe does not document those fields.

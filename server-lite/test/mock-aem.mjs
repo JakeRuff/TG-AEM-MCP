@@ -193,6 +193,7 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
   };
 
   const faults = {};
+  const versions = {};
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, "http://x");
     const path = decodeURIComponent(url.pathname);
@@ -276,6 +277,11 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
       }
       // A request that carries this marker fails as a whole, like a JCR constraint violation would.
       if (raw.includes("__FAIL__")) return send(500, "<div id=Status>500</div><div id=Message>javax.jcr.nodetype.ConstraintViolationException</div>", "text/html");
+      if (path === "/bin/wcmcommand" && form.get("cmd") === "createVersion") {
+        if (faults.noVersions || !get(form.get("path"))) return send(500, "<div id=Status>500</div><div id=Message>Cannot create version</div>", "text/html");
+        (versions[form.get("path")] ??= []).push(form.get("label"));
+        return send(200, "<div id=Status>200</div>", "text/html");
+      }
       if (path === "/bin/wcmcommand") {
         const parent = get(form.get("parentPath"));
         const tpl = get(form.get("template"));
@@ -321,6 +327,17 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
         parent[name] = content;
         touch(parent);
         return send(201, { changes: [] });
+      }
+      if (op === "move") {
+        const [pp, name] = parentOf(path);
+        const [dp, dname] = parentOf(form.get(":dest"));
+        const from = get(pp), to = get(dp);
+        if (!from?.[name] || !to) return send(404, "missing", "text/html");
+        if (to[dname]) return send(412, "<div id=Status>412</div><div id=Message>Destination exists</div>", "text/html");
+        to[dname] = from[name];
+        delete from[name];
+        touch(from); touch(to);
+        return send(201, {});
       }
       if (op === "delete") {
         const [pp, name] = parentOf(path);
@@ -423,7 +440,7 @@ export function startMockAem({ user = "agent", password = "pw", repo = initialRe
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const { port } = server.address();
-      resolve({ url: `http://127.0.0.1:${port}`, repo, get, log, faults, close: () => server.close() });
+      resolve({ url: `http://127.0.0.1:${port}`, repo, get, log, faults, versions, close: () => server.close() });
     });
   });
 }

@@ -22,11 +22,21 @@ aem_write properties with page and set changes them, for example {"jcr:title":"S
 
 This uses AEM's own Export to Adobe Target. It must be enabled in the plugin options and the user must ask for it.
 
-1. aem_read view properties on the variation. It must be a web variation, and target must show a cloud configuration. If target is null, someone has to add the Adobe Target configuration in the fragment's or folder's properties (Cloud Services tab) first. That is not something to work around.
+1. aem_read view properties on the variation. It must be a web variation, and target must show a cloud configuration. If target is null, see the next section.
 2. Publish first when visitors will see the offer: an offer references the fragment's pages and assets on the public site. That is a separate approved step (aem_write publish).
 3. aem_write export_target with page set to the variation. Read the warnings in the preview.
 4. After approval, aem_apply. AEM pushes the offer to Target.
 5. Confirm the offer in Target before building an activity on it. Target can take up to ten minutes to list it. Use the offer Target lists, never a guessed ID.
 6. After later content changes, export again with options {"action":"update"}. options {"action":"delete"} removes the offer.
+
+## Give a fragment its Adobe Target settings
+
+A fragment exports only when it, or a folder above it, carries the Adobe Target cloud configuration. For a fragment that has none:
+
+1. Find a fragment in the same site that already exports: aem_read view properties shows its target settings.
+2. aem_write properties with page set to the new fragment (not a variation) and options {"targetFrom":"<the fragment that works>"}. The preview lists the exact properties it copies. Nothing is invented: the names and values are the ones AEM stored on the working fragment.
+3. After approval, aem_apply, then read the properties again and continue with the export.
+
+If no fragment in the site exports yet, the first configuration is made in AEM: the fragment's or folder's properties, Cloud Services tab. A folder's own settings are also changed there.
 
 Building the activity, audiences and goals happens in Target and Analytics with their own tools. Hand over the variation path, the offer name as Target lists it and the receipt ID.

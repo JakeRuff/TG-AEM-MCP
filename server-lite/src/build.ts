@@ -10,7 +10,7 @@ import { trimJcr } from "./jcr.js";
 
 export interface Receipt {
   id: string;
-  kind: "build" | "update" | "page" | "node" | "snapshot" | "export";
+  kind: "build" | "update" | "page" | "node" | "snapshot" | "export" | "move" | "remove";
   task: string;
   createdAt: string;
   target: string;
@@ -20,6 +20,8 @@ export interface Receipt {
   contentAccepted?: boolean;
   nodes: { path: string; intended: any; snapshot?: any; status: "created" | "missing" | "unknown" }[];
   updates?: { path: string; before: Record<string, unknown>; after: Record<string, unknown>; error?: string }[];
+  moved?: { from: string; to: string; previousNext?: string };
+  removed?: { path: string; version: string | null; next?: string; snapshot: unknown };
   readback: { ok: boolean; mismatches: string[] };
   error?: string;
 }
@@ -164,7 +166,7 @@ export class Builder {
       .sort()
       .map((f) => {
         const r: Receipt = JSON.parse(readFileSync(join(dir, f), "utf8"));
-        return { id: r.id, kind: r.kind, createdAt: r.createdAt, page: r.page, nodes: r.nodes.map((n) => n.path), updated: r.updates?.map((u) => u.path), readbackOk: r.readback.ok, error: r.error };
+        return { id: r.id, kind: r.kind, createdAt: r.createdAt, page: r.page, nodes: r.nodes.map((n) => n.path), updated: r.updates?.map((u) => u.path), moved: r.moved, removed: r.removed && { path: r.removed.path, version: r.removed.version }, readbackOk: r.readback.ok, error: r.error };
       });
   }
 

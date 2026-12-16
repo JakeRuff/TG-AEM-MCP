@@ -1,6 +1,7 @@
 // Small page-level operations: listing, creating, publishing, undoing and reading served markup.
 import { load } from "cheerio";
 import { AemClient, AemError } from "./aem.js";
+import { Arrange } from "./arrange.js";
 import { Builder } from "./build.js";
 import { nodeName } from "./jcr.js";
 
@@ -11,7 +12,7 @@ function hitProp(hit: any, rel: string): unknown {
 }
 
 export class Content {
-  constructor(private aem: AemClient, private builder: Builder, private allowPublish: boolean) {}
+  constructor(private aem: AemClient, private builder: Builder, private arrange: Arrange, private allowPublish: boolean) {}
 
   async pages(path: string) {
     const node = await this.aem.getJson(path, 2);
@@ -81,7 +82,9 @@ export class Content {
     const receipt = this.builder.loadReceipt(args.task, args.receiptId);
     if (receipt.target !== this.aem.cfg.url) throw new Error("Receipt belongs to a different instance.");
     if (receipt.kind === "build") return this.builder.remove(args.task, receipt.id, args.dryRun);
-    if (receipt.kind !== "update" || !receipt.readback.ok || !receipt.updates) throw new Error("Only a verified add or change can be undone. For a property edit, preview a new change back to the before-values in its receipt.");
+    if (receipt.kind === "move") return this.arrange.undoMove(receipt, args.task, args.dryRun);
+    if (receipt.kind === "remove") return this.arrange.undoRemove(receipt, args.task, args.dryRun);
+    if (receipt.kind !== "update" || !receipt.readback.ok || !receipt.updates) throw new Error("Only a verified add, change, move or remove can be undone. For a property edit, preview a new change back to the before-values in its receipt.");
     const changes = receipt.updates.map(entry => {
       const set: Record<string, { expected: unknown; value: unknown }> = {};
       let styles;

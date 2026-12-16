@@ -360,6 +360,124 @@ test("aem_visual renders, mocks up without saving and compares", { skip: !proces
   assert.match((await call("aem_visual", { action: "compare", reference: ids[0] })).error, /needs reference, actual/);
 });
 
+const kids = path => Object.keys(aem.get(path)).filter(key => typeof aem.get(path)[key] === "object" && !Array.isArray(aem.get(path)[key]));
+const SIDE = `${PAGE}/jcr:content/root/container/container_223059690`;
+
+test("a component moves within its container and to another one, with AEM's own move, and back", async () => {
+  await write({ action: "add", page: PAGE, parent: "root/container/container", components: [
+    { type: "title", name: "arr_a", fields: { "jcr:title": "A" } }, { type: "title", name: "arr_b", fields: { "jcr:title": "B" } }] });
+  const start = kids(MAIN);
+  assert.deepEqual(start.slice(-2), ["arr_a", "arr_b"]);
+
+  // Reorder in place: no move request, only Sling's order.
+  let mark = posts().length;
+  const preview = await call("aem_write", { action: "move", task: "lean", page: PAGE, section: "root/container/container/arr_b", options: { before: "arr_a" } });
+  assert.equal(posts().length, mark);
+  assert.deepEqual([preview.moves, preview.to, preview.position], [`${MAIN}/arr_b`, `${MAIN}/arr_b`, "before arr_a"]);
+  assert.equal(preview.fingerprint, undefined);
+  const reordered = await call("aem_apply", { previewId: preview.previewId });
+  assert.ok(reordered.applied && reordered.readback.ok, JSON.stringify(reordered));
+  assert.deepEqual(kids(MAIN).slice(-2), ["arr_b", "arr_a"]);
+  assert.deepEqual(posts().slice(mark).map(r => new URLSearchParams(r.body).get(":order")), ["before arr_a"]);
+  assert.match(reordered.next, /undo with the receipt id moves it back/);
+
+  // To another container, where a component of that name already exists.
+  await write({ action: "add", page: PAGE, parent: "root/container/container", components: [{ type: "title", name: "title_moving", fields: { "jcr:title": "Moving" } }] });
+  mark = posts().length;
+  const moved = await write({ action: "move", page: PAGE, section: "root/container/container/title_moving", parent: "root/container/container_223059690", options: { before: "sharing" } });
+  assert.equal(moved.to, `${SIDE}/title_moving`);
+  assert.equal(aem.get(MAIN).title_moving, undefined);
+  assert.equal(aem.get(SIDE).title_moving["jcr:title"], "Moving");
+  assert.equal(kids(SIDE)[kids(SIDE).indexOf("title_moving") + 1], "sharing");
+  const request = new URLSearchParams(posts().slice(mark).find(r => r.body.includes("%3Aoperation=move")).body);
+  assert.equal(request.get(":dest"), `${SIDE}/title_moving`);
+
+  // A name the destination already has gets a suffix instead of overwriting.
+  const clash = await call("aem_write", { action: "move", task: "lean", page: PAGE, section: "root/container/container/title", parent: "root/container/container_223059690" });
+  assert.deepEqual([clash.to, clash.position], [`${SIDE}/title_1`, "last"]);
+
+  const receipt = (await call("aem_read", { view: "receipts", task: "lean" })).filter(r => r.kind === "move").pop();
+  assert.deepEqual(receipt.moved, { from: `${MAIN}/title_moving`, to: `${SIDE}/title_moving` });
+  const back = await write({ action: "undo", receiptId: receipt.id });
+  assert.equal(back.to, `${MAIN}/title_moving`);
+  assert.equal(aem.get(SIDE).title_moving, undefined);
+  assert.equal(kids(MAIN).at(-1), "title_moving");
+});
+
+test("a move is refused when it cannot work, and when the page changed after the preview", async () => {
+  const move = args => call("aem_write", { action: "move", task: "lean", page: PAGE, ...args });
+  assert.match((await move({ section: "root/container/container/arr_a" })).error, /needs parent .* options\.before/);
+  assert.match((await move({ section: "root/container/container", parent: "root/container/container/contentfragment" })).error, /cannot be moved into itself/);
+  assert.match((await move({ section: "root/container/container/nosuch", options: { before: "arr_a" } })).error, /Component not found/);
+  const unknown = await move({ section: "root/container/container/arr_a", options: { before: "nosuch" } });
+  assert.match(unknown.errors[0], /'nosuch' is not a component in/);
+  assert.equal(unknown.previewId, undefined);
+  assert.match((await move({ section: "root/container/container/arr_a", parent: "root/container/image" })).errors[0], /is not a container/);
+  const notAllowed = await move({ section: "root/container/container/contentfragment", parent: "root/container/container_223059690" });
+  assert.match(notAllowed.errors[0], /wknd\/components\/contentfragment is not allowed in this container\. Allowed: .*wknd\/components\/title/);
+  assert.equal(notAllowed.previewId, undefined);
+  assert.match((await call("aem_write", { action: "move", page: PAGE, section: "root/container/container/arr_a", options: { before: "arr_b" } }, readOnly)).error, /not writable|outside|allowed/i);
+
+  const stale = await move({ section: "root/container/container/arr_a", options: { before: "arr_b" } });
+  aem.get(MAIN).arr_a["jcr:title"] = "Edited by an author";
+  const mark = posts().length;
+  assert.match((await call("aem_apply", { previewId: stale.previewId })).error, /changed since preview/);
+  assert.equal(posts().length, mark);
+});
+
+test("a component is removed after a preview, AEM keeps a page version, and undo puts it back in place", async () => {
+  const section = "root/container/container/arr_b";
+  const before = JSON.stringify(aem.get(`${MAIN}/arr_b`));
+  const order = kids(MAIN);
+  const mark = posts().length;
+  const preview = await call("aem_write", { action: "remove", task: "lean", page: PAGE, section });
+  assert.equal(posts().length, mark);
+  assert.deepEqual([preview.removes, preview.type], [`${MAIN}/arr_b`, "wknd/components/title"]);
+  const removed = await call("aem_apply", { previewId: preview.previewId });
+  assert.ok(removed.applied && removed.readback.ok, JSON.stringify(removed));
+  assert.equal(aem.get(`${MAIN}/arr_b`), undefined);
+  assert.deepEqual(aem.versions[PAGE], [removed.versionSaved]);
+  assert.match(removed.next, /undo with the receipt id puts it back/);
+
+  const restored = await write({ action: "undo", receiptId: removed.receipt.id });
+  assert.ok(restored.readback.ok, JSON.stringify(restored));
+  assert.deepEqual(kids(MAIN), order);
+  const strip = text => text.replace(/"jcr:(created|lastModified)(By)?":"[^"]*",?/g, "");
+  assert.equal(strip(JSON.stringify(aem.get(`${MAIN}/arr_b`))), strip(before));
+
+  // A container goes with everything in it, and the preview says so. No page version is not a reason to refuse.
+  const whole = await call("aem_write", { action: "remove", task: "lean", page: PAGE, section: "root/container/container/contentfragment" });
+  assert.match(whole.warnings[0], /also removes the \d+ component/);
+  aem.faults.noVersions = true;
+  const unversioned = await write({ action: "remove", page: PAGE, section: "root/container/container/arr_a" });
+  delete aem.faults.noVersions;
+  assert.equal(unversioned.versionSaved, null);
+  assert.equal(aem.get(`${MAIN}/arr_a`), undefined);
+  assert.match((await call("aem_write", { action: "remove", page: PAGE, section: "root" })).error, /page's root/);
+  assert.match((await call("aem_write", { action: "remove", page: PAGE })).error, /Missing: section/);
+});
+
+test("a fragment gets the Adobe Target settings of one that already exports, then exports", async () => {
+  const fresh = "/content/experience-fragments/wknd/plain/unconfigured";
+  const props = args => call("aem_write", { action: "properties", task: "lean", ...args });
+  assert.match((await props({ page: `${fresh}/master`, options: { targetFrom: XF } })).error, /belong on the fragment or its folder, not on a variation\. Use .*unconfigured\./);
+  assert.match((await props({ page: fresh, options: { targetFrom: "/content/experience-fragments/wknd/plain" } })).error, /No Adobe Target settings found/);
+
+  // Given a variation as the source, its fragment's settings are used, without the record of that variation's own export.
+  const preview = await props({ page: fresh, options: { targetFrom: `${XF}/master` } });
+  assert.ok(preview.previewId, JSON.stringify(preview));
+  const text = JSON.stringify(preview);
+  assert.match(text, /testandtarget\/wknd/);
+  assert.match(text, /cq:adobeTargetExportFormat/);
+  assert.doesNotMatch(text, /exportedToTarget/);
+  const applied = await call("aem_apply", { previewId: preview.previewId });
+  assert.ok(applied.applied, JSON.stringify(applied));
+  assert.deepEqual(aem.get(`${fresh}/jcr:content`)["cq:cloudserviceconfigs"], ["/etc/cloudservices/testandtarget/wknd"]);
+
+  const exported = await write({ action: "export_target", page: `${fresh}/master` });
+  assert.equal(exported.done, "export in Adobe Target");
+});
+
 test("nothing the tools said names an operation the model cannot call", () => {
   const leaked = seen.map(text => text.match(UNKNOWN_TOOL)?.[0]).filter(Boolean);
   assert.deepEqual([...new Set(leaked)], []);
