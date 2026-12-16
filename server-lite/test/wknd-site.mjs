@@ -1,8 +1,8 @@
 // The real WKND site (templates, policies, Core Component dialogs, two article pages) plus a few
 // additions that exercise cases the sample content does not have.
 import { fileURLToPath } from "node:url";
-// The fixtures (Adobe Core Components and WKND as content packages) are shared with the original server.
-import { wkndRepo } from "../../server-src/test/fixtures.mjs";
+// The fixture data (Adobe Core Components and WKND as content packages) is shared with the original server.
+import { wkndRepo } from "./fixtures.mjs";
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
 const T = "nt:unstructured";
