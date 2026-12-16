@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "aem": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/server/aem-server.mjs"
+      ],
+      "env": {
+        "AEM_URL": "${user_config.aem_url}",
+        "AEM_USER": "${user_config.aem_user}",
+        "AEM_PASSWORD": "${user_config.aem_password}",
+        "AEM_COOKIE": "${user_config.aem_cookie}",
+        "AEM_ALLOWED_ROOTS": "${user_config.allowed_roots}",
+        "AEM_ALLOW_PUBLISH": "${user_config.allow_publish}",
+        "AEM_ALLOW_TARGET_EXPORT": "${user_config.allow_target_export}"
+      }
+    }
+  }
+}
