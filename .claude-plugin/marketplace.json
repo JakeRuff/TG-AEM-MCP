@@ -7,6 +7,11 @@
       "name": "aem-page-builder",
       "source": "./plugins/aem-page-builder",
       "description": "Inspect, preview, author and verify native AEM 6.5 content using live components, policies and scoped changes."
+    },
+    {
+      "name": "aem-lite",
+      "source": "./plugins/aem-lite",
+      "description": "Experimental lean rewrite: eight tools, one preview-then-apply write path. Pages, Experience Fragments, properties, screenshots and export to Adobe Target."
     }
   ]
 }

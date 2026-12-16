@@ -29,3 +29,26 @@ jobs:
       - run: npm test
         env:
           AEM_MCP_SERVER: ../plugins/aem-page-builder/server/aem-server.mjs
+  lite:
+    name: aem-lite (experimental)
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    defaults:
+      run:
+        working-directory: server-lite
+    env:
+      AEM_CHROME_PATH: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: server-lite/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run bundle
+      - run: git diff --exit-code --stat -- ../plugins/aem-lite
+      - run: npm test
+        env:
+          AEM_MCP_SERVER: ../plugins/aem-lite/server/aem-server.mjs

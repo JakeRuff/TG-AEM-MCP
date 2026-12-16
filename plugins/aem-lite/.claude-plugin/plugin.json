@@ -1,0 +1,64 @@
+{
+  "name": "aem-lite",
+  "displayName": "AEM Lite (experimental)",
+  "version": "0.1.0-exp.1",
+  "description": "Experimental lean AEM 6.5 authoring: eight tools, one preview-then-apply write path. Pages, Experience Fragments, properties, screenshots and export to Adobe Target.",
+  "author": {
+    "name": "TGAEM team"
+  },
+  "keywords": [
+    "aem",
+    "aem-6.5",
+    "experience-fragments",
+    "adobe-target",
+    "mcp",
+    "experimental"
+  ],
+  "userConfig": {
+    "aem_url": {
+      "type": "string",
+      "title": "AEM author URL",
+      "description": "The author instance the agent works on, e.g. http://localhost:4502. Use a dev or sandbox author.",
+      "required": true,
+      "default": "http://localhost:4502"
+    },
+    "aem_user": {
+      "type": "string",
+      "title": "AEM user",
+      "description": "Your own author account, or a dedicated non-admin agent account. Leave empty if you use a login-token cookie instead.",
+      "default": ""
+    },
+    "aem_password": {
+      "type": "string",
+      "title": "AEM password",
+      "description": "Stored in your system's secure credential store, not in a settings file.",
+      "sensitive": true,
+      "default": ""
+    },
+    "aem_cookie": {
+      "type": "string",
+      "title": "Login-token cookie",
+      "description": "Only if the author has no basic auth (SSO): login-token=... copied from a signed-in browser. It expires.",
+      "sensitive": true,
+      "default": ""
+    },
+    "allowed_roots": {
+      "type": "string",
+      "title": "Writable paths",
+      "description": "Comma-separated content paths the agent may change, e.g. /content/site/en/sandbox,/content/experience-fragments/site/sandbox. Nothing outside these can be written. Empty = read-only.",
+      "default": ""
+    },
+    "allow_publish": {
+      "type": "boolean",
+      "title": "Allow publishing",
+      "description": "Lets the agent activate pages and fragments. Leave off unless publishing is part of the job.",
+      "default": false
+    },
+    "allow_target_export": {
+      "type": "boolean",
+      "title": "Allow export to Adobe Target",
+      "description": "Lets the agent export Experience Fragment variations to Adobe Target as offers. Leave off unless that is part of the job.",
+      "default": false
+    }
+  }
+}
