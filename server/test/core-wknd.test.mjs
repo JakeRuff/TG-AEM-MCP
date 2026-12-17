@@ -854,3 +854,25 @@ test("mixed readback failures keep ordered evidence and later snapshots without 
     delete aem.faults.failedPath;
   }
 });
+
+test("explicit Teaser copy resolves dialog inheritance on add and change without overriding explicit choices", async () => {
+  const plan={type:"teaser",title:"Autumn",description:"<p>Leaves</p>"};
+  const initial=await dry("root/container/container",[plan]);
+  const t=initial.tree[0].tree;
+  assert.deepEqual([t.titleFromPage,t.descriptionFromPage].map(String),["false","false"]);
+  const chosen=await dry("root/container/container",[{...plan,titleFromPage:true}]);
+  assert.equal(String(chosen.tree[0].tree.titleFromPage),"true");
+  assert.match(chosen.warnings.join(" "),/titleFromPage/);
+  const main=aem.get(MAIN);
+  main.inherited={"jcr:primaryType":"nt:unstructured","sling:resourceType":"wknd/components/teaser",titleFromPage:"true"};
+  try {
+    const request={action:"change",page:PAGE,changes:[{path:MAIN+"/inherited",set:{"jcr:title":{expected:null,value:"Summer"}}}]};
+    const preview=await toolOn(client,"aem_preview",request);
+    assert.ok(preview.results[0].fields.includes("titleFromPage"));
+    assert.equal(main.inherited.titleFromPage,"true");
+    const saved=await toolOn(client,"aem_apply",{previewId:preview.previewId});
+    assert.equal(saved.status,"applied");
+    assert.equal(String(main.inherited.titleFromPage),"false");
+    assert.equal(main.inherited["jcr:title"],"Summer");
+  } finally { delete main.inherited; }
+});

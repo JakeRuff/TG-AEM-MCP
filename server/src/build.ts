@@ -6,7 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { AemClient, AemError, orderedReads } from "./aem.js";
 import { ComponentRegistry } from "./dialog.js";
 import { type PageContext, PolicyResolver } from "./policy.js";
-import { BuildPlan, Compiled, PlanCompiler, checkSwatches, checkReferences, collectIds, convertField, getDeep, newSink, reserveHtmlId } from "./plan.js";
+import { inheritanceFields, BuildPlan, Compiled, PlanCompiler, checkSwatches, checkReferences, collectIds, convertField, getDeep, newSink, reserveHtmlId } from "./plan.js";
 import { trimJcr } from "./jcr.js";
 
 export interface Receipt {
@@ -404,6 +404,20 @@ export class Builder {
         if (stylesOnly) await this.registry.requireComponent(rt);
         const fields = stylesOnly ? [] : await this.registry.fields(rt);
         const sink = newSink();
+        for (const [source,flag] of inheritanceFields) {
+          const schema = fields.find(f=>f.property===flag);
+          if (!ch.set?.[source]?.value || !schema?.checkbox) continue;
+          if (ch.set[flag]) {
+            const v = ch.set[flag].value;
+            if (v===true || String(v)===schema.checkbox.value)
+              sink.warnings.push(flag + " may override explicit " + source + ".");
+            continue;
+          }
+          if (current[flag] === undefined || String(current[flag]) === schema.checkbox.value) {
+            edits.push([flag,{expected:current[flag] ?? null,value:false}]);
+            sink.warnings.push("Disable " + flag + " for explicit " + source + ".");
+          }
+        }
         const checks: ((actual: any) => string | undefined)[] = []; // readback, one per change
         const pairs: [string, string][] = [];
         const stale: string[] = [];
