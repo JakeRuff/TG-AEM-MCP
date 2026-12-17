@@ -6,6 +6,7 @@ import { PNG } from "pngjs";
 import { z } from "zod";
 import { checkPurchaseTarget, preparePurchase } from "./purchase-preview.js";
 import type { PurchaseScenario } from "./purchase-fixtures.js";
+import { designChecks, pageReview, typography } from "./quality.js";
 import { AemClient } from "./aem.js";
 
 const width = z.number().int().min(240).max(2560);
@@ -118,8 +119,10 @@ export class Visual {
   }
 
   /** Capture one element at each width. With edits it is a mockup: applied in the browser only. */
-  async render(page: string, selector: string, widths: number[], opts: { purchaseScenario?: PurchaseScenario; preview?: z.infer<typeof previewChanges>; baseline?: boolean; detail?: boolean; images?: boolean }) {
+  async render(page: string, selector: string, widths: number[], opts: { purchaseScenario?: PurchaseScenario; preview?: z.infer<typeof previewChanges>; baseline?: boolean; detail?: boolean; images?: boolean; design?: z.infer<typeof designChecks> }) {
     const { purchaseScenario: scenario, preview, baseline, detail, images = true } = opts;
+    const full = ["body", "html"].includes(selector.trim());
+    if (opts.design?.some(c => !widths.includes(c.width))) throw Error("Include each design viewport in widths.");
     if (baseline && !preview) throw new Error("baseline requires preview edits.");
     if (preview?.some(edit => edit.atWidths?.some(w => !widths.includes(w)))) throw new Error("Every atWidths value must be in widths.");
     return this.browser(page, async open => {
@@ -129,17 +132,32 @@ export class Visual {
         const tab = await open(width);
         const edits = preview?.filter(edit => !edit.atWidths || edit.atWidths.includes(width)) ?? [];
         const capture = async (previewOnly: boolean) => {
-          const { data, ...report } = await this.capture(tab, selector, detail ? undefined : 1);
-            const warnings = scenario && await tab.evaluate(() => {
+          const element = await this.captureTarget(tab, selector);
+          const report = await this.measure(tab, element, detail ? 101 : 1, full);
+          const checks = opts.design?.filter(c => c.width === width) ?? [];
+          const review = full || checks.length ? await pageReview(tab, checks) : undefined;
+          const textStyles = full || detail ? await typography(tab, selector) : undefined;
+          const warnings = scenario && await tab.evaluate(() => {
               const icons = Array.from(document.fonts).some(font => font.family.includes("Material Symbols") && font.status === "loaded");
               return icons ? [] : ["Material Symbols unavailable. Some icons may display as text in this isolated preview."];
             });
-            if (warnings && page.endsWith("/payment")) warnings.push("Layout only. Payment services are offline.");
-            if (warnings && page.endsWith("/policy-documentation")) warnings.push("Document delivery is offline.");
-            if (warnings && page.endsWith("/confirmation")) warnings.push("Synthetic example only. No policy was issued.");
-            reports.push({ ...report, previewOnly, ...(scenario ? { purchaseScenario: scenario, synthetic: true, warnings } : {}),
-              captureId: this.save(data) });
-          if (images) pngs.push({ type: "image", mimeType: "image/png", data: Buffer.from(data).toString("base64") });
+          if (warnings && page.endsWith("/payment")) warnings.push("Layout only. Payment services are offline.");
+          if (warnings && page.endsWith("/policy-documentation")) warnings.push("Document delivery is offline.");
+          if (warnings && page.endsWith("/confirmation")) warnings.push("Synthetic example only. No policy was issued.");
+          const captures = [];
+          for (const part of report.parts) {
+            const data = full ? await tab.screenshot({ type: "png", clip: part, captureBeyondViewport: true })
+              : await element.screenshot({ type: "png" });
+            captures.push({ ...part, captureId: this.save(data) });
+            if (images) pngs.push({ type: "image", mimeType: "image/png", data: Buffer.from(data).toString("base64") });
+          }
+          const coverage = { scope: full ? "page" : "section", ...report.bounds, tiles: captures.length };
+          const problems = review?.issues.length || review?.design.some(c => c.error || c.differences?.length);
+          reports.push({ width, metrics: report.metrics, coverage, previewOnly, textStyles,
+            ...(scenario ? { purchaseScenario: scenario, synthetic: true, warnings } : {}),
+            ...(review ? { review: { ...review, status: problems ? "needs revision" :
+              review.truncated ? "incomplete" : "inspect images", behavior: "unverified" } } : {}),
+            ...(captures.length === 1 ? { captureId: captures[0].captureId } : { tiles: captures }) });
         };
         if (baseline && edits.length) await capture(false);
         if (edits.length) await applyPreview(tab, edits);
@@ -236,7 +254,7 @@ export class Visual {
           return Object.fromEntries(Object.entries(counts).map(([key, group]) =>
             [key, [...group].sort((a,b) => b[1] - a[1]).slice(0, 8).map(([value]) => value)]));
         });
-        profiles.push({ width, ...tokens });
+        profiles.push({ width, ...tokens, textStyles: await typography(tab, "body", 20) });
         await tab.close();
       }
       return profiles;
@@ -254,8 +272,15 @@ export class Visual {
     const width = tab.viewport()!.width;
     const el = typeof target === "string" ? await this.captureTarget(tab, target) : target;
     if (typeof target !== "string" && !(await el.isVisible())) throw new Error("The comparison crop must stay visible.");
-    await el.scrollIntoView();
-    const metrics = await el.evaluate(async (root, limit) => {
+    const { metrics } = await this.measure(tab, el, metricLimit, false);
+    const data = await el.screenshot({ type: "png" });
+    return { width, metrics, data };
+  }
+
+  private async measure(tab: Page, el: ElementHandle<Element>, metricLimit: number, full: boolean) {
+    if (full) await tab.evaluate(() => window.scrollTo(0, 0));
+    else await el.scrollIntoView();
+    const { metrics, bounds } = await el.evaluate(async (root, limit, full) => {
       const images = Array.from(root.querySelectorAll("img"));
       if (root instanceof HTMLImageElement) images.unshift(root);
       const visible = images.filter(img => img.getClientRects().length && (img.currentSrc || img.src || img.srcset));
@@ -272,20 +297,31 @@ export class Visual {
         clearTimeout(timer);
       }
       await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-      const nodes = limit === 1 ? [root] : [root, ...Array.from(root.querySelectorAll("*")).slice(0, limit - 1)];
-      return nodes.map(n => {
+      const nodes = limit === 1 ? [root] : [root, ...Array.from(root.querySelectorAll("*:not(script,link,style,noscript,template,svg *)")).filter(n => n.getClientRects().length).slice(0, limit - 1)];
+      const metrics = nodes.map(n => {
         const style = getComputedStyle(n);
         const { x, y, width, height } = n.getBoundingClientRect();
         return { tag: n.tagName, classes: n.className.toString(), x: x + scrollX, y: y + scrollY, width, height,
+          fontWeight: style.fontWeight, fontStyle: style.fontStyle, fontSize: style.fontSize, lineHeight: style.lineHeight,
           textAlign: style.textAlign, alignItems: style.alignItems, justifyContent: style.justifyContent,
           objectPosition: style.objectPosition, font: style.font, color: style.color, background: style.backgroundColor, padding: style.padding,
           margin: style.margin, gap: style.gap, display: style.display, objectFit: style.objectFit,
           overflow: n.scrollWidth > n.clientWidth && n.clientWidth > 0 };
       });
-    }, metricLimit);
-    if (metrics[0].width * metrics[0].height > 16_000_000) throw new Error("Choose a smaller section.");
-    const data = await el.screenshot({ type: "png" });
-    return { width, metrics, data };
+      const box = root.getBoundingClientRect();
+      const doc = document.documentElement;
+      const bounds = full ? { x: 0, y: 0, width: Math.max(innerWidth, doc.scrollWidth, document.body.scrollWidth),
+        height: Math.max(innerHeight, doc.scrollHeight, document.body.scrollHeight) } :
+        { x: Math.max(0, box.x + scrollX), y: Math.max(0, box.y + scrollY), width: box.width, height: box.height };
+      return { metrics, bounds };
+    }, metricLimit, full);
+    const { width, height } = bounds;
+    const tile = full ? Math.min(12000, Math.floor(16_000_000 / width)) : height;
+    if (height <= 0 || width <= 0 || (full ? width > 12000 || height > tile * 8 : width * height > 16_000_000)) throw Error("Capture too large. Review smaller sections through the footer.");
+    const parts = [];
+    for (let y = 0; y < height; y += tile)
+      parts.push({ ...bounds, y: bounds.y + y, height: Math.min(tile, height - y) });
+    return { metrics, bounds, parts };
   }
 
   compare(reference: string, actual: string) {

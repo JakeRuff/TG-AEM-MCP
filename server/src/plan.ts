@@ -1,3 +1,4 @@
+import { inspectTree, teaserCandidate } from "./quality.js";
 import { formScope, checkConditions, isConditionList, type Condition } from "./conditions.js";
 import { AemClient, orderedReads } from "./aem.js";
 import { ComponentRegistry, FieldSchema } from "./dialog.js";
@@ -273,7 +274,9 @@ export class PlanCompiler {
       if (r) nodes.push(r);
     }
     if (sink.count > this.limit) errors.push(`Plan has ${sink.count} components; the limit is ${this.limit}. Split it.`);
-    checkConditions(sink.conditions, [formScope(ctx.content, parentRel), ...nodes.map(n => n.tree)], errors);
+    const scope = formScope(ctx.content, parentRel);
+    for (const n of nodes) inspectTree(n.tree, parentRel + "/" + n.name, scope !== ctx.content, errors, warnings);
+    checkConditions(sink.conditions, [scope, ...nodes.map(n => n.tree)], errors);
     await checkReferences(this.aem, sink);
 
     return {
@@ -435,6 +438,15 @@ export class PlanCompiler {
           if (isPanel) await this.checkPanelItem(child, childAllowed, cw, errors);
           const r = await this.compileOne(child, ctx, childAllowed, rel, childNames, cw, sink, ids);
           if (r) tree[r.name] = r.tree;
+        }
+        // A single component would replace this container in its parent.
+        const teaser = teaserCandidate(tree, allowed);
+        if (teaser) {
+          const alternative = await this.policies.policyFor(ctx, rel, teaser);
+          const classes = this.policies.defaultClasses(alternative?.node);
+          const hint = classes ? ` (defaultClasses: ${classes})` : "";
+          const warning = `${parentRel}: check whether one allowed Teaser (${teaser})${hint} can own the heading, content and action before assembling separate components.`;
+          if (!warnings.includes(warning)) warnings.push(warning);
         }
       }
     }

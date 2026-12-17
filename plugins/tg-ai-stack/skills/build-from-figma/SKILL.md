@@ -1,19 +1,15 @@
 ---
 name: build-from-figma
-description: Build an AEM 6.5 page or Experience Fragment variation from a Figma frame - read the design, plan, preview, apply, then compare in the browser.
+description: Use whenever the user asks to build or update an AEM page or Experience Fragment from Figma, a design URL, or a screenshot, including ordinary requests without a slash command.
 argument-hint: <figma-url> <page-path> <task-id>
 arguments: [figma, page, task]
-disable-model-invocation: true
 ---
 
-When the host expands named arguments use `$figma`, `$page`, `$task`. Otherwise use the values in the user request. Never treat unresolved placeholders as data.
+Use the request or resolved arguments `$figma`, `$page`, `$task`. Ignore unresolved placeholders.
 
-1. aem_info. If target is not ok, stop. If the page is outside writableRoots, offer a mockup with the aem-inspect skill instead.
-2. Read design.md, authoring.md and visual.md with aem_info guides.
-3. Follow design.md steps 1 to 5: read the design, import one reference image per section and width, and write the plan table.
-4. Make sure the destination exists (aem_read). If not, preview aem_preview create_page, or create_xf for an Experience Fragment variation (fragments.md), and apply it after approval.
-5. aem_preview add with expect assertions. Fix every error and preview again until it returns a previewId.
-6. Show the table, the preview's warnings and "Not supported". Wait for approval. Then aem_apply.
-7. Reuse the markup check from aem_apply. Compare fresh aem_visual captures with the reference at each design width. Inspect the images.
-8. Only for a section that is clearly off: aem_visual tune, and apply its proposal after approval.
-9. Report what was built, receipt IDs, what was verified at which widths, what was not verified and what is not supported.
+1. Check aem_info and rootWarnings. For a read-only destination inspect the design and propose a plan. Never bypass a refused write.
+2. Read design.md, authoring.md and visual.md together with aem_info guides. Include fragments.md for an Experience Fragment.
+3. Follow design.md even if screenshots fail. Check relevant deployed examples and native options. Identify missing behavior and content before saving.
+4. Preview with aem_preview and meaningful expect assertions. Show the plan, limitations and warnings for approval. Apply only the reviewed preview using aem_apply.
+5. Review fresh aem_visual page captures through the footer and compare rendered text styles and actions. Correct what the approved scope permits using the same preview and approval process, then repeat verification after the last edit.
+6. Report remaining defects, uncertainties and receipts. A partial build is incomplete.

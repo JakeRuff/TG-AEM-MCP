@@ -17,6 +17,7 @@ export interface Config {
   target: AemInstanceConfig;
   source?: AemInstanceConfig;
   nodeRoots: string[];
+  rootWarnings?: string[];
   allowUploads: boolean;
   /** Content writes are only permitted under these JCR paths. Empty = read-only. */
   allowedRoots: string[];
@@ -57,7 +58,21 @@ function instance(prefix: string, url: string): AemInstanceConfig {
   };
 }
 
+export function parseRoots(setting: string, value: string, warnings: string[]) {
+  const roots: string[] = [];
+  for (const [index, part] of value.split(",").entries()) {
+    if (!part.trim()) continue;
+    const path = part.trim().replace(/\/$/, "");
+    if (!path.startsWith("/") || /[?#\\\x00-\x1f]/.test(path) ||
+        path.slice(1).split("/").some(segment => !segment || segment === "." || segment === "..")) {
+      warnings.push(setting + " entry " + (index + 1) + " ignored. Use an absolute JCR path without empty or relative segments.");
+    } else roots.push(path);
+  }
+  return roots;
+}
+
 export function loadConfig(): Config {
+  const rootWarnings: string[] = [];
   const source = env("AEM_SOURCE_URL");
   const reads = env("AEM_READ_CONCURRENCY", "4")!;
   const bundled = fileURLToPath(new URL("../guides/", import.meta.url));
@@ -69,9 +84,10 @@ export function loadConfig(): Config {
       readConcurrency: /^[1-4]$/.test(reads) ? Number(reads) : 1,
     },
     source: source ? instance("AEM_SOURCE", source) : undefined,
-    nodeRoots: (env("AEM_NODE_ROOTS") ?? "").split(",").map(s => s.trim().replace(/\/+$/, "")).filter(Boolean),
+    rootWarnings,
+    nodeRoots: parseRoots("AEM_NODE_ROOTS", env("AEM_NODE_ROOTS") ?? "", rootWarnings),
     allowUploads: bool("AEM_ALLOW_UPLOADS", false),
-    allowedRoots: (env("AEM_ALLOWED_ROOTS", "") || "").split(",").map((s) => s.trim().replace(/\/$/, "")).filter(Boolean),
+    allowedRoots: parseRoots("AEM_ALLOWED_ROOTS", env("AEM_ALLOWED_ROOTS") ?? "", rootWarnings),
     allowPublish: bool("AEM_ALLOW_PUBLISH", false),
     allowTargetExport: bool("AEM_ALLOW_TARGET_EXPORT", false),
     taskDir: resolve(env("AEM_TASK_DIR") ?? join(env("CLAUDE_PLUGIN_DATA") ?? join(homedir(), ".aem-mcp"), "tasks")),

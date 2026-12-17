@@ -8,7 +8,7 @@ Read-only. Do not fix anything while diagnosing.
 2. aem_read view styles with that section: selected style IDs, their labels and the policy they come from.
 3. aem_inventory with the one type and everywhere:true: which containers offer which styles. A missing mapping, an unreadable policy and an empty style group need different fixes.
 4. aem_check with selector: which wrapper actually carries the class.
-5. aem_read view styles again with selector and width: the computed CSS at the failing width. If a class is present but has no effect, compare a working example for ancestor layout, breakpoint, selector specificity and missing CSS.
+5. Run aem_read view styles with width for computed CSS and textStyles. The server tries the authored path or ID and labels inferred matches. Use selector to narrow the search. Inspect candidates when a match is ambiguous. If a class is present but has no effect, compare a working example for ancestor layout, breakpoint, selector specificity and missing CSS.
 6. Report the responsible layer: the authored selection, the policy, the CSS or the parent layout. Say which parts are confirmed and which are guesses.
 
 When changing styles keep unrelated selected styles, and in a single-choice group replace only the conflicting option. A page request does not authorize a policy change: a policy is shared by every page on the template. Report a needed new option or stylesheet work separately.

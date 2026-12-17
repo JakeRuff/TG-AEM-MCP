@@ -64,10 +64,10 @@ export class Inventory {
           if (!allowed) entry.allowed = ctx.editable ? "unknown (no policy mapping found here: none exists, or the AEM account cannot read the template's policies)" : "unknown (static template)";
           else {
             const selected = types ? allowed.resourceTypes.filter(t => types.includes(t)) : allowed.resourceTypes;
-            const sigKey = selected.join("|");
+            const sigKey = allowed.resourceTypes.join("|");
             if (!setKeys.has(sigKey)) {
               setKeys.set(sigKey, `set${setKeys.size + 1}`);
-              allowedSets[setKeys.get(sigKey)!] = selected;
+              allowedSets[setKeys.get(sigKey)!] = allowed.resourceTypes;
             }
             entry.allowedSet = setKeys.get(sigKey);
             if (allowed.groups.length) entry.allowedGroups = allowed.groups;
@@ -96,13 +96,28 @@ export class Inventory {
                 } else {
                   const key = `p${Object.keys(stylePolicies).length + 1}`;
                   policyKeys.set(cp.path, key);
-                  stylePolicies[key] = { path: cp.path, title: cp.node["jcr:title"], styles: groups.map((g) => ({ group: g.label, multiple: g.multiple, options: g.styles.map((st) => `${st.label} (${st.classes})`) })), settings: Object.keys(settings).length ? settings : undefined };
+                  const styles = groups.map(g => ({
+                    group: g.label,
+                    multiple: g.multiple,
+                    options: g.styles.map(st => {
+                      const label = g.label + " / " + st.label;
+                      const resolved = this.policies.resolveStyles(groups, [label]);
+                      const input = !resolved.errors.length && resolved.ids[0] === st.id ? label : st.id;
+                      return { input, label: st.label, classes: st.classes };
+                    })
+                  }));
+                  stylePolicies[key] = { path: cp.path, title: cp.node["jcr:title"],
+                    defaultClasses: this.policies.defaultClasses(cp.node), styles,
+                    settings: Object.keys(settings).length ? settings : undefined };
                 }
               }
               if (policyKeys.get(cp.path)) styles[art] = policyKeys.get(cp.path)!;
             }
             if (Object.keys(styles).length) entry.stylePolicy = styles;
           }
+          if (types) entry.availability = Object.fromEntries(types.map(type => [type,
+            !allowed ? "policy unknown" : !allowed.resourceTypes.includes(type) ? "not listed" :
+            components[type]?.error ? "listed, deployment missing" : components[type] ? "allowed and deployed" : "listed"]));
           containers.push(entry);
         }
         await walk(v, r);
@@ -111,7 +126,8 @@ export class Inventory {
     await walk(ctx.content, "");
     if (container && !containers.length) throw Error("Container not found: " + container);
     const data = { page: ctx.page, template: ctx.template, editableTemplate: ctx.editable, containers, allowedSets,
-      selectedTypes: types, components, stylePolicies: includeStyles ? stylePolicies : undefined };
+      selectedTypes: types, scope: "allowedSets lists the complete policy. Details may be filtered. Runtime configuration is unverified.",
+      components, stylePolicies: includeStyles ? stylePolicies : undefined };
     if (this.cache.size >= 8) this.cache.delete(this.cache.keys().next().value!);
     this.cache.set(key, data);
     return data;
@@ -134,7 +150,8 @@ export class Inventory {
       const describe = async (rel: string) => {
         const pol = await this.policies.policyFor(ctx, `${rel}/__new__`, info.resourceType);
         const d: any = { container: rel, policy: pol?.path ?? null };
-        if (pol) Object.assign(d, { title: pol.node["jcr:title"], styles: this.policies.styleGroups(pol.node), settings: this.policies.settings(pol.node) });
+        if (pol) Object.assign(d, { title: pol.node["jcr:title"], defaultClasses: this.policies.defaultClasses(pol.node),
+          styles: this.policies.styleGroups(pol.node), settings: this.policies.settings(pol.node) });
         if (info.isContainer) {
           const childPolicy = await this.policies.childPolicy(ctx, `${rel}/__new__`, pol, isPanel(info.chain));
           if (childPolicy) {
@@ -177,9 +194,9 @@ export class Inventory {
     const type = component.replace(/^\/(apps|libs)\//, "");
     const containers = [];
     for (const mapping of await this.policies.mappingsFor(context, type)) {
-      const resolved = context.confRoot && await this.policies.policyNode(context.confRoot, mapping.policy);
+      const resolved = context.confRoot ? await this.policies.policyNode(context.confRoot, mapping.policy) : null;
       containers.push({ container: mapping.container, mapping: mapping.policy, policy: resolved ? resolved.path : null,
-        groups: resolved ? this.policies.styleGroups(resolved.node) : [] });
+        defaultClasses: this.policies.defaultClasses(resolved?.node), groups: resolved ? this.policies.styleGroups(resolved.node) : [] });
     }
     return { page, template: context.template, component: type, containers };
   }

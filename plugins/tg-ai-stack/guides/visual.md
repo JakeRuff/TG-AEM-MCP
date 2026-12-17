@@ -17,16 +17,24 @@ Nothing above saves to AEM. Previews cannot add behavior. To build the result, m
 
 1. Restate the request as expected results. Derive them from the request and the reference, not from what was built.
 2. Stored values: the readback in the aem_apply result, or aem_read with section.
-3. Served markup: aem_check with expect. Each selector defaults to one match. Use count 0 for a removed wrapper. Check classes on the wrapper that carries them, and the element with data-show-hide-condition for each rule.
+3. Served markup: aem_check with expect. Each selector defaults to one match. Use text for exact copy with normalized whitespace and href for the exact served destination. Use count 0 for a removed wrapper. Check classes on the wrapper that carries them, and the element with data-show-hide-condition for each rule.
 
     {"page":"/content/example/en/details","expect":[{"selector":"#details","classes":["card"]},{"selector":"#rail-details","condition":{"kind":"options","name":"transport","operand":"eq","value":"Rail"}}]}
 
-4. Appearance: aem_visual without preview at every agreed width, on the affected section and the layout around it. Where a reference capture exists, aem_visual compare at the same width and crop.
-5. Report expected and observed behavior, remaining issues, receipt and capture IDs and what was not verified. Keep an author save, a publication and a Target export apart.
+4. Run aem_visual with page and no preview. Full-page defaults are 1440, 768, 390 and 320 px. Include other supplied reference widths. Inspect every image through the footer, including all tiles on long pages. A selector other than body or html crops a section. Use the crop for closer review.
+5. Compare visible hierarchy, wrapping, alignment, crops, emphasis and states with the reference. textStyles samples distinct rendered text runs, including nested formatting. Compare computed values and actual markup on relevant example pages. Reuse only confirmed choices. When a PNG exists use aem_visual compare at matching widths and crops.
+6. Review each width's issues, markup and coverage. The last explicit expect list for this page is rerun on fresh page renders in this session. Supply the complete list when revising it. Investigate failed checks, missing actions, placeholders, overflow and clipped text. Never infer behavior from a button or a successful save. Inspect visible states without submitting forms.
+7. Fix confirmed issues within scope using authoring.md, then repeat the checks on the final revision. Report unresolved requirements, missing checks, receipt and capture IDs. Mark incomplete work explicitly. Distinguish author save, publication and export.
 
-aem_apply already returns readback and a check of the page. Reuse them. Without expect, aem_check only proves the page renders. Markup checks cannot confirm JavaScript behavior. Look at the images: a lower pixel error can coexist with missing content. Check wrapping, cropping, horizontal overflow, empty and repeated states. If no browser is available, say visual review is pending.
+## Targeted comparisons
 
-Results carry wrapper metrics. options {"detail":true} adds child metrics. options {"images":false} returns capture IDs without images.
+Use options.design only for values supported by a design or an approved reference. Supply one visible selector per check and the corresponding viewport. Positions are document coordinates. Compare the element painting the text.
+
+    {"page":"/content/example/en/home","options":{"design":[{"width":1440,"selector":"#intro em","expected":{"fontSize":24,"color":"#233344"}}]}}
+
+Supported values are width, height, x, y, gap, fontSize, lineHeight (pixels), fontWeight (number), fontFamily (first declared family), fontStyle, color and background (six-digit hex). Allow one pixel for rounding. Colors and weights are exact. Unchecked details still need review. options.detail adds child metrics. options.images false returns capture IDs only.
+
+For a specific component, use aem_read view styles with section and width. Add selector for a descendant and target with the same expected properties to rank single policy changes on the loaded page. Check evidence and remaining differences. These trials are temporary. Never apply an inferred match without confirming the component and previewing the change.
 
 ## Tune styles against a reference
 

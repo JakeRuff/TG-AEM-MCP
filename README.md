@@ -38,7 +38,9 @@ TG-AEM uses a separate, authenticated browser for author screenshots. Chrome Dev
 - **Verify.** Check the receipt and saved content. If a request is interrupted, inspect the task receipts before retrying. AEM accepting replication or export leaves public delivery or the Target offer unverified. Confirm separately.
 - **Protect local data.** The plugin data directory can contain authored text, receipts, migration maps, saved jobs, screenshots and learned references. Keep it private. Avoid sensitive input in mockups. Public migration URLs and asset downloads do not receive AEM credentials.
 
-Use `aem-author` for pages and fragments, `aem-inspect` for read-only diagnosis and `experiment` for Target and CJA. Explicit workflows include `/tg-ai-stack:build-from-figma` and `/tg-ai-stack:migrate-page`.
+Use `aem-author` for pages and fragments, `aem-inspect` for read-only diagnosis and `experiment` for Target and CJA. Design requests can select `build-from-figma` automatically. The explicit commands `/tg-ai-stack:build-from-figma` and `/tg-ai-stack:migrate-page` remain available.
+
+Full-page reviews capture desktop, tablet and mobile views through the footer. Review reported issues and nested text styles alongside the images. See the [design workflow](plugins/tg-ai-stack/guides/design.md) and [visual checks](plugins/tg-ai-stack/guides/visual.md). Inventory now returns the complete allowed set even with filtered details. In scripts, pass each style option’s `input` to preview.
 
 ## Moving from Page Builder or Lite
 
