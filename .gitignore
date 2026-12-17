@@ -1,4 +1,4 @@
 node_modules/
-server-src/dist/
+server/dist/
 .aem-mcp/
 .writable

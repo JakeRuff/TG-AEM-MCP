@@ -1,17 +1,16 @@
 {
   "name": "tgaem-plugins",
-  "owner": { "name": "TGAEM team" },
-  "metadata": { "description": "Internal Claude Code plugins for AEM work" },
+  "owner": {
+    "name": "TGAEM team"
+  },
+  "metadata": {
+    "description": "Internal Claude Code plugins for AEM work"
+  },
   "plugins": [
     {
-      "name": "aem-page-builder",
-      "source": "./plugins/aem-page-builder",
-      "description": "Inspect, preview, author and verify native AEM 6.5 content using live components, policies and scoped changes."
-    },
-    {
-      "name": "aem-lite",
-      "source": "./plugins/aem-lite",
-      "description": "Experimental lean rewrite: eight tools, one preview-then-apply write path. Pages, Experience Fragments, properties, screenshots and export to Adobe Target."
+      "name": "tg-ai-stack",
+      "source": "./plugins/tg-ai-stack",
+      "description": "Build, migrate and verify AEM 6.5 pages and Experience Fragments with Chrome DevTools, Adobe Target and Customer Journey Analytics."
     }
   ]
 }
