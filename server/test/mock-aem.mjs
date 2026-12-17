@@ -72,6 +72,7 @@ export function initialRepo() {
           policy_nested: { "jcr:primaryType": T, "jcr:title": "Nested", components: ["/apps/tg/components/title", "/apps/tg/components/text", "/apps/tg/components/image", "/apps/tg/components/linklist"] } },
         accordion: { "jcr:primaryType": T, policy_acc: { "jcr:primaryType": T, components: ["/apps/tg/components/container"] } },
         title: { "jcr:primaryType": T, policy_title: { "jcr:primaryType": T, "jcr:title": "Title",
+          "cq:styleDefaultClasses": "heading heading-base",
           "cq:styleGroups": { "jcr:primaryType": T, item0: { "jcr:primaryType": T, "cq:styleGroupLabel": "Size", "cq:styleGroupMultiple": false,
             "cq:styles": { "jcr:primaryType": T, item0: { "jcr:primaryType": T, "cq:styleId": "1001", "cq:styleLabel": "Display", "cq:styleClasses": "cmp-title--display" },
               item1: { "jcr:primaryType": T, "cq:styleId": "1002", "cq:styleLabel": "Small", "cq:styleClasses": "cmp-title--small" } } },

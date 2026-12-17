@@ -2,13 +2,13 @@
 
 ## The sequence for every change
 
-1. aem_info for what may be written.
+1. aem_info for what may be written. Resolve rootWarnings affecting the destination. For designs also follow design.md and visual.md.
 2. aem_inventory with the page: its containers and the types each accepts. A type allowed in one container may be unavailable in another.
 3. aem_inventory with container and types (full resource types): field names and style labels for what you will use. For one type, example:true shows a real authored use, with field names, child paths and multifield rows.
 4. aem_read for what is authored now. Large pages return an outline. Pass section, and fields or depth, for exact values.
-5. aem_preview to preview. It never writes. Put markup assertions in expect. Copy every path, field name and style label from the results of steps 2 to 4.
+5. aem_preview to preview. It never writes. Put markup assertions in expect. Use exact paths and fields. Copy each style option’s input value. Keep classes separate.
 6. A preview with errors returns no previewId. Fix every reported item and preview again.
-7. Show the preview, its warnings and anything the page does not support. Wait for the user's approval.
+7. Show the preview, its warnings and anything the page does not support. Wait for the user's approval of that preview. A request to investigate further authorizes inspection. Continue independent read-only checks while awaiting approval.
 8. aem_apply with the previewId. It works once, for ten minutes, and refuses if the content changed since the preview. If it expires, preview again and obtain fresh approval.
 9. Read the result: readback, and the check aem_apply ran on the page. Then verify with visual.md.
 10. Report what changed, the receipt IDs, what was verified and what was not.

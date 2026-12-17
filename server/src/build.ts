@@ -1,3 +1,4 @@
+import { contentWarnings } from "./quality.js";
 import { formScope, checkConditions } from "./conditions.js";
 import { renameSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -467,6 +468,12 @@ export class Builder {
         if (sink.conditions.length) {
           formPage ??= await this.policies.pageContext(page);
           checkConditions(sink.conditions, [formScope(formPage.content, rel)], sink.errors);
+        }
+        sink.warnings.push(...contentWarnings({ ...current, ...entry.after }, ch.path));
+        if (entry.after.type === "password" && /\/form\/text$/.test(rt)) {
+          formPage ??= await this.policies.pageContext(page);
+          if (formScope(formPage.content, rel) === formPage.content)
+            sink.errors.push(ch.path + ": standalone password field outside a form. Check the native login component.");
         }
         await checkReferences(this.aem, sink);
 

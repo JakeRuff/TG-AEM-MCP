@@ -258,6 +258,12 @@ export class PolicyResolver {
     return p;
   }
 
+  /** Applied by the policy even when no style IDs are authored. Never a selectable input. */
+  defaultClasses(policyNode: any): string | undefined {
+    const raw = policyNode?.["cq:styleDefaultClasses"];
+    return [raw].flat().filter(v => typeof v === "string").join(" ").trim().replace(/\s+/g, " ") || undefined;
+  }
+
   styleGroups(policyNode: any): StyleGroup[] {
     const groups = policyNode?.["cq:styleGroups"];
     if (!groups) return [];
@@ -295,6 +301,11 @@ export class PolicyResolver {
           if (eq(full, want) || eq(s.label, want) || sameClasses || s.id === want) matches.push({ g, s });
         }
       const exact = matches.filter((m) => eq(`${m.g.label} / ${m.s.label}`, want));
+      // Older inventory appended CSS in parentheses. Prefer an actual label, including literal parentheses.
+      if (!matches.length) for (const g of groups) for (const s of g.styles) {
+        const legacy = s.label + " (" + s.classes + ")";
+        if (eq(legacy, want) || eq(g.label + " / " + legacy, want)) matches.push({ g, s });
+      }
       const pick = exact.length === 1 ? exact : matches;
       if (pick.length === 0) errors.push(`Style "${req}" is not in this component's policy${groups.length ? ` (available: ${groups.flatMap((g) => g.styles.map((s) => `${g.label} / ${s.label}`)).join(", ")})` : " (the policy has no styles)"}.`);
       else if (pick.length > 1) errors.push(`Style "${req}" is ambiguous: ${pick.map((m) => `"${m.g.label} / ${m.s.label}"`).join(", ")}.`);

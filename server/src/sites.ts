@@ -41,7 +41,7 @@ export const scope = {
 };
 type Scope = { siteRoot: string; page: string };
 type Sample = { page: string; section: string; selector: string; width: number };
-type Pattern = { verifiedGain?: number; samples?: { width: number; captureId: string; selector: string; metrics?: unknown }[]; page: string; section: string; type: string; styles: string[]; terms: string; previewUrl: string };
+type Pattern = { verifiedGain?: number; samples?: { width: number; captureId: string; selector: string; metrics?: unknown }[]; page: string; section: string; type: string; defaultClasses?: string; styles: string[]; terms: string; previewUrl: string };
 const hash = (data: unknown) => createHash("sha256").update(JSON.stringify(data)).digest("hex");
 
 function copyGrid(grid: any, rel: string, omissions: string[]) {
@@ -86,8 +86,9 @@ export class Sites {
     const groups = this.policies.styleGroups(policy?.node);
     const ids = [node["cq:styleIds"] ?? []].flat().map(String);
     const htmlId = typeof node.id === "string" && node.id.trim() && collectIds(ctx.content).get(node.id) === 1 ? node.id : undefined;
-    const detail = { type, htmlId, policy: policy?.path, groups, ids, styles: this.policies.labelsFor(groups, ids) };
-    return { ctx, detail };
+    const detail = { type, htmlId, policy: policy?.path, defaultClasses: this.policies.defaultClasses(policy?.node),
+      groups, ids, styles: this.policies.labelsFor(groups, ids) };
+    return { ctx, detail, node };
   }
 
   private async profile({ siteRoot, page }: Scope, depth: 0 | "infinity" = "infinity") {
@@ -144,7 +145,7 @@ export class Sites {
     return { conventions, profileId, siteRoot: args.siteRoot, template: ctx.template, policies, pages,
       damFolders: [...folders], ...pagination,
       ...(args.compact ? { page: ctx.page, previewUrl } : {}),
-      components: args.compact ? items.map(({ section, type, styles }) => ({ section, type, styles })) : items,
+      components: args.compact ? items.map(({ section, type, defaultClasses, styles }) => ({ section, type, defaultClasses, styles })) : items,
       next: "Use aem_inventory for allowed components and dialogs. Store approved reference pages with aem_find site and options.learn." };
   }
 
@@ -160,12 +161,13 @@ export class Sites {
         // Count every component in authored order, resolving policies only for requested rows.
         if (type && total++ >= offset && items.length < limit) {
           const pol = await this.policies.policyFor(ctx, section, type);
+          const defaultClasses = this.policies.defaultClasses(pol?.node);
           const styles = this.policies.labelsFor(this.policies.styleGroups(pol?.node), [node["cq:styleIds"] ?? []].flat());
           const children = Object.values<any>(node).map(n => n?.["sling:resourceType"]).filter(Boolean);
           // A child component named "title" is a node, not a text property.
-          const terms = [key, type, ...styles, ...children, node["jcr:title"], node.title]
+          const terms = [key, type, defaultClasses, ...styles, ...children, node["jcr:title"], node.title]
             .flat().filter(value => typeof value === "string" || typeof value === "number").join(" ").slice(0, 800);
-          items.push({ page: ctx.page, section, type, styles, terms, previewUrl });
+          items.push({ page: ctx.page, section, type, defaultClasses, styles, terms, previewUrl });
         }
         await walk(node, section);
       }

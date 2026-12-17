@@ -18,6 +18,12 @@ The suite uses an in-memory author, Core Component fixtures and a copied plugin.
 - Change the version in `package.json` and update its lockfile. `npm run bundle` synchronizes both host manifests and regenerates the AEM bundle, Chrome archive and notices. Commit these with source changes. Keep the upstream license files and fixture attribution.
 - From the repo root run `claude plugin validate . --strict` and `claude plugin validate plugins/tg-ai-stack --strict`. Check a clean local install before publishing.
 
+## Reviewing design changes
+
+Use the mock author for writes and repeatable layout failures. The quality tests exercise policy choices, ambiguous matches, full-page capture, clipping, content and markup. For a read-only check on an actual author, use the new bundle with empty write roots. Confirm aem_info first. Use aem_inventory, aem_check with expected content and destinations, then aem_visual on an existing page. Compare the output to independently observed defects and the reference. Verify inferred component matches manually. Expect no writes.
+
+To assess a model change or plugin release, repeat the same ordinary-language requests in fresh sessions with the same model, reference material, permissions and starting content. Include more than one brand and at least one case with incomplete references. Track unsupported substitutions, unresolved defects, false completion claims and user interventions separately. Use authorized disposable destinations for any writes. Server tests alone cannot establish model reliability.
+
 ## Private release check
 
 In a new Claude Code session run `/tg-ai-stack:check-setup`. Confirm the correct author and empty grants, then read a known page. Verify a managed Figma frame, the intended Target workspace and a CJA data view with an authorized team account. Check an approved disposable page in a sandbox with narrowly scoped writes. Verify a small change, its receipt and its undo. Keep publication and offer export disabled for this check.

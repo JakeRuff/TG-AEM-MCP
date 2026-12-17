@@ -521,3 +521,82 @@ test("changing a variation template after approval cannot silently change the fr
     assert.equal(posts().length, count);
   } finally { initial["cq:xfVariantType"] = oldType; }
 });
+
+test("filtered detail retains policy membership and executable choices", async () => {
+  const type = "wknd/components/title", other = "wknd/components/text", container = "root/container/container";
+  const inv = await call("aem_inventory", { page: PAGE, container, types: [type, "example/unavailable"] });
+  const [where] = inv.containers;
+  assert.ok(inv.allowedSets[where.allowedSet].includes(other));
+  assert.equal(inv.components[other], undefined);
+  assert.equal(where.availability[type], "allowed and deployed");
+  assert.equal(where.availability["example/unavailable"], "not listed");
+  for (const { options } of inv.stylePolicies[where.stylePolicy[type]].styles) {
+    for (const { input } of options) {
+      const preview = await call("aem_preview", { action: "add", page: PAGE, parent: container,
+        components: [{ type, fields: { "jcr:title": "Sample" }, styles: [input] }] });
+      assert.ok(preview.previewId, JSON.stringify(preview));
+      assert.equal(preview.review.visual, "pending");
+    }
+  }
+});
+
+test("invalid roots appear before authoring", async () => {
+  const c = await connect({ AEM_ALLOWED_ROOTS: "x/content/demo,/content/sandbox" });
+  try {
+    const info = await call("aem_info", {}, c);
+    assert.deepEqual(info.writableRoots, ["/content/sandbox"]);
+    assert.match(info.rootWarnings[0], /AEM_ALLOWED_ROOTS entry 1/);
+  } finally { await c.close(); }
+});
+
+test("full review covers the footer, styled runs and failed checks without writing", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE), mark = posts().length;
+  page.testHtml = `<!doctype html><style>
+    body{height:100vh;margin:0} main{height:1600px} article{width:120px} em{font-weight:800}
+    @media(max-width:800px){input{width:35px} article div{width:500px}}
+    </style><main><p>Before <em>accent</em></p><article><div>Example</div></article>
+    <input placeholder="Enter a long phrase" value="secret"><input type=password><button class="cmp-button">Next</button></main>
+    <footer id="end" style="height:160px;background:red">[address] <a href="#">Read</a>
+      <a href="#end">Self</a><a id="other" href="#elsewhere">Jump</a><span id="elsewhere">Target</span></footer>`;
+  try {
+    const check = await call("aem_check", { page: PAGE, expect: [{ selector: "main a[href]" }] });
+    assert.equal(check.ok, false);
+    const rendered = await client.callTool({ name: "aem_visual", arguments: { page: PAGE, options: {
+      design: [{ width: 1440, selector: "em", expected: { fontWeight: 400, fontStyle: "italic" } }] } } });
+    assert.ok(!rendered.isError, rendered.content[0].text);
+    const rows = JSON.parse(rendered.content[0].text);
+    assert.deepEqual(rows.map(r => r.width), [1440,768,390,320]);
+    assert.doesNotMatch(rendered.content[0].text, /secret/);
+    const { PNG } = await import("pngjs");
+    for (const [i, row] of rows.entries()) {
+      const png = PNG.sync.read(Buffer.from(rendered.content[i+1].data, "base64"));
+      assert.ok(png.height >= 1760 && png.height === row.coverage.height);
+      assert.deepEqual([...png.data.slice(-png.width*4, -png.width*4+3)], [255,0,0]);
+      assert.ok(row.textStyles.some(t => t.fontStyle === "italic" && t.fontWeight === "800"));
+      assert.equal(row.review.status, "needs revision");
+      assert.equal(row.review.markup.ok, false);
+      const issues = row.review.issues.join(" ");
+      for (const flag of [/password/,/placeholder copy/,/button action/,/link destination/]) assert.match(issues, flag);
+      assert.equal(row.review.issues.filter(issue => issue.includes("targeting its own section")).length, 1);
+      if (i) { assert.match(issues, /overflow/); assert.match(issues, /clipped/); }
+    }
+    assert.equal(rows[0].review.design[0].differences.length, 1);
+    assert.equal(rows[0].review.design[0].differences[0].actual, 800);
+    assert.deepEqual(rows[1].review.design, []);
+    assert.equal(posts().length, mark);
+  } finally { delete page.testHtml; }
+});
+
+test("tall page tiles and explicit crops retain distinct coverage", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  page.testHtml = '<style>body{margin:0;height:900px}</style><main style="height:12050px"></main><footer style="height:70px">End</footer>';
+  try {
+    const render = selector => call("aem_visual", { page: PAGE, selector, widths:[320], options:{images:false} });
+    const [full] = await render("body");
+    assert.deepEqual(full.tiles.map(t => [t.y,t.height]), [[0,12000],[12000,120]]);
+    const [crop] = await render("footer");
+    assert.equal(crop.coverage.scope, "section");
+    assert.equal(crop.coverage.height, 70);
+    assert.equal(crop.review, undefined);
+  } finally { delete page.testHtml; }
+});

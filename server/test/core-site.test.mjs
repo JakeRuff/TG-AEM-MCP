@@ -87,6 +87,12 @@ test("inventory resolves containers, groups, dialog fields and styles", async ()
   const title = inv.components["tg/components/title"];
   assert.ok(title.fields.includes("type:select[h1|h2|h3]"));
   assert.equal(inv.stylePolicies[main.stylePolicy["tg/components/title"]].styles[0].group, "Size");
+  const defaults = "heading heading-base";
+  assert.equal(inv.stylePolicies[main.stylePolicy["tg/components/title"]].defaultClasses, defaults);
+  assert.equal(mappings.containers.find(row => row.container === "root/container").defaultClasses, defaults);
+  const full = await tool("aem_inventory", { page: PAGE, types: ["tg/components/title"], container: main.rel, options: { full: true } });
+  assert.equal(full.policy.defaultClasses, defaults);
+  assert.ok(!full.policy.styles.flatMap(group => group.styles).some(option => option.classes === defaults));
   assert.ok(inv.components["tg/components/image"].fields.some((f) => f.startsWith("fileReference:")));
   assert.ok(inv.components["tg/components/linklist"].fields.includes("items:multifield(composite){linkURL!,text}"));
   assert.match(inv.components["tg/components/accordion"].panels, /Containers/);
@@ -955,4 +961,44 @@ test("batch approval cannot be reused on a modified job", async () => {
   writeFileSync(join(taskDir, "jobs", shown.jobId, "job.json"), JSON.stringify({ target: aem.url, task: "other", entries: [] }));
   assert.match((await applyChange(shown)).error, /changed since preview/);
   assert.equal(posts(), count);
+});
+
+test("scope computed CSS to a repository wrapper and rank its policy choices in memory", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  aem.get(C).sample_style = { "jcr:primaryType": "nt:unstructured", "sling:resourceType": "tg/components/title" };
+  page.testHtml = `<style>small{font-size:12px}.cmp-title--display small{font-size:26px}</style>
+    <div data-cq-resource-path="${C}/sample_style"><small>item</small></div><small>other</small>`;
+  const mark = aem.log.length;
+  try {
+    const args = { view:"styles", path:PAGE, section:"root/container/sample_style", width:720 };
+    const auto = await tool("aem_read", args);
+    assert.equal(auto.scoped, true, JSON.stringify(auto));
+    const detail = await tool("aem_read", { ...args, selector:"small", target:{fontSize:26} });
+    assert.equal(detail.metrics[0].fontSize, "12px");
+    assert.deepEqual(detail.recommendation.closer[0].ids, ["1001"]);
+    assert.deepEqual(detail.recommendation.closer[0].remaining, []);
+    assert.equal(detail.recommendation.previewOnly, true);
+    assert.ok(aem.log.slice(mark).every(r => r.method !== "POST"));
+  } finally {
+    delete page.testHtml;
+    delete aem.get(C).sample_style;
+  }
+});
+
+test("unmarked wrappers require unique content and policy evidence", { skip: !process.env.AEM_CHROME_PATH }, async () => {
+  const page = aem.get(PAGE);
+  aem.get(C).example = { "jcr:primaryType": "nt:unstructured", "sling:resourceType": "tg/components/title",
+    "jcr:title": "Explore <em>today</em>", "cq:styleIds": ["1001"] };
+  const item = '<aside class="cmp-title--display">Explore <em>today</em></aside>';
+  const args = { view:"styles", path:PAGE, section:"root/container/example", width:640 };
+  try {
+    page.testHtml = item + "<em>Unrelated</em>";
+    const inferred = await tool("aem_read", { ...args, selector:"em" });
+    assert.match(inferred.evidence, /inferred/);
+    page.testHtml = item + item;
+    const ambiguous = await tool("aem_read", { ...args, selector:"em" });
+    assert.equal(ambiguous.matches, 2);
+    assert.equal(ambiguous.metrics, undefined);
+    assert.equal(ambiguous.candidates.length, 2);
+  } finally { delete page.testHtml; delete aem.get(C).example; }
 });

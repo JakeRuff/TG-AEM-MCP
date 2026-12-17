@@ -1,16 +1,8 @@
 # Translate a design into native content
 
-Read a Figma frame with the Figma MCP server (`figma-gateway`, set up once with `/setup-figma-mcp`), never with this server. Take the file key and node ID from the URL (`node-id=12-345` is node `12:345`; for a branch URL use the branch key). Call `create_session` first and load the `figma-design-to-code` skill before `get_design_context`.
-
-1. `get_metadata` for the layer tree with sizes and positions. Pick the sections to build, top to bottom.
-2. `get_design_context` and `get_variable_defs` per section for padding, gaps, colours, fonts and token names. The generated code is a reference only. The build uses native AEM components.
-3. `get_screenshot` per section and viewport at 1x. Download the PNG into taskDir (from aem_info), then aem_visual import with the absolute path. Keep a table of section, width and capture ID. Use a Figma frame of the same width as the viewport, because a size difference counts as a mismatch.
-4. aem_inventory on the destination. Match each design section to a deployed component, its dialog fields and its style labels. A headline, image and action may fit one teaser: check its dialog and policy.
-5. Write the plan as a table: design section, component type, fields, style labels, open questions. List what the page does not support under "Not supported" instead of approximating it.
-6. Build with authoring.md. Compare with visual.md.
-
-Never write to the Figma file. If the Figma tools are missing, ask the user to run `/setup-figma-mcp`. Without Figma access work from a screenshot the user supplies and label measured numbers as estimates.
-
-Record frame width, container bounds, heading hierarchy, spacing, crop and visible states. Label inferred mobile behavior when the reference only shows desktop. Check the parent grid and gutters before changing children. Preserve authored links and alternative text.
-
-For a critique give the most consequential issue, its evidence and a way to test the fix.
+1. Identify the page, scope and required behavior. For Figma use the managed figma-gateway. Extract the file or branch key and node ID from the URL (`node-id=12-345` becomes `12:345`). Call create_session, load figma-design-to-code, then get_metadata and get_design_context. Use get_variable_defs for relevant tokens. Treat generated code as reference content. Never edit Figma.
+2. Get a screenshot for each supplied viewport when available. Save PNGs in taskDir and use aem_visual import. If image access fails, continue with metadata, design context and any supplied images. Retry malformed image responses with excludeScreenshot when supported. Record which references are missing. Avoid claims of visual parity without visual evidence.
+3. Read the destination and aem_inventory. Check the actual container's allowedSet, availability, fields and policy before ruling anything out. Missing detail in a filtered result says nothing about other types. Distinguish permission, deployment, integration settings and verified behavior. A form or button alone cannot establish an integration.
+4. Inspect relevant examples on the same brand and template. Use aem_find site with options.widths, aem_inventory with one type and example:true plus options.exampleRoot, or aem_find sections on previously learned references. Read the authored fields and rendered textStyles. Before combining components, check how one native component renders with no style selected. Policy defaultClasses already apply. Omit styles on add to use that appearance. Only pass selectable inputs for variants. Recheck every reference against destination policy.
+5. Plan each section's content, controls, component, style inputs and unresolved needs. Preserve hierarchy, intended emphasis, spacing, responsive flow, links, images and alt text. Separate confirmed values from assumptions. Flag masked text, missing destinations and unsupported behavior. Keep mockups visibly distinct and avoid saving simulated controls. Never invent contact details, links or policy options.
+6. Follow authoring.md for preview, approval and apply. Use visual.md to inspect the entire saved result. Resolve substantive issues first. Use individual measurements for uncertain or visibly different areas. Label inferred mobile behavior and disclose remaining deviations.
