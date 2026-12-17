@@ -1,4 +1,4 @@
-name: AEM MCP
+name: TG-AI-Stack
 on:
   pull_request:
   push:
@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 12
     defaults:
       run:
-        working-directory: server-src
+        working-directory: server
     env:
       AEM_CHROME_PATH: /usr/bin/google-chrome
     steps:
@@ -20,35 +20,12 @@ jobs:
         with:
           node-version: 24
           cache: npm
-          cache-dependency-path: server-src/package-lock.json
+          cache-dependency-path: server/package-lock.json
       - run: npm ci
       - run: npm test
       - run: node test/build-benchmark.mjs
       - run: npm run bundle
-      - run: git diff --exit-code --stat -- ../plugins/aem-page-builder
+      - run: git diff --exit-code --stat -- ../plugins/tg-ai-stack
       - run: npm test
         env:
-          AEM_MCP_SERVER: ../plugins/aem-page-builder/server/aem-server.mjs
-  lite:
-    name: aem-lite (experimental)
-    runs-on: ubuntu-latest
-    timeout-minutes: 12
-    defaults:
-      run:
-        working-directory: server-lite
-    env:
-      AEM_CHROME_PATH: /usr/bin/google-chrome
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: server-lite/package-lock.json
-      - run: npm ci
-      - run: npm test
-      - run: npm run bundle
-      - run: git diff --exit-code --stat -- ../plugins/aem-lite
-      - run: npm test
-        env:
-          AEM_MCP_SERVER: ../plugins/aem-lite/server/aem-server.mjs
+          AEM_MCP_SERVER: ../plugins/tg-ai-stack/server/aem-server.mjs

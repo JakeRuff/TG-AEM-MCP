@@ -1,0 +1,50 @@
+{
+  "mcpServers": {
+    "TG-AEM": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/server/aem-server.mjs"
+      ],
+      "env": {
+        "AEM_URL": "${user_config.aem_url}",
+        "AEM_USER": "${user_config.aem_user}",
+        "AEM_PASSWORD": "${user_config.aem_password}",
+        "AEM_COOKIE": "${user_config.aem_cookie}",
+        "AEM_ALLOWED_ROOTS": "${user_config.allowed_roots}",
+        "AEM_NODE_ROOTS": "${user_config.node_roots}",
+        "AEM_ALLOW_UPLOADS": "${user_config.allow_uploads}",
+        "AEM_ALLOW_PUBLISH": "${user_config.allow_publish}",
+        "AEM_SOURCE_URL": "${user_config.source_url}",
+        "AEM_SOURCE_USER": "${user_config.source_user}",
+        "AEM_SOURCE_PASSWORD": "${user_config.source_password}",
+        "AEM_ALLOW_TARGET_EXPORT": "${user_config.allow_target_export}"
+      }
+    },
+    "chrome-devtools": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/server/chrome.mjs",
+        "--isolated",
+        "--headless",
+        "--no-usage-statistics",
+        "--no-performance-crux",
+        "--redact-network-headers"
+      ],
+      "env": {
+        "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"
+      }
+    },
+    "adobe-target": {
+      "type": "http",
+      "url": "https://targetmcp.adobe.io/mcp",
+      "alwaysLoad": false
+    },
+    "adobe-cja": {
+      "type": "http",
+      "url": "https://cja-mcp.adobe.io/mcp",
+      "alwaysLoad": false
+    }
+  }
+}

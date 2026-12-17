@@ -1,0 +1,18 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "tg-ai-stack",
+  "version": "1.0.0",
+  "description": "Inspect, preview, author and verify native AEM 6.5 content using live components, policies and scoped changes.",
+  "author": {
+    "name": "TGAEM team"
+  },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "TG-AI-Stack",
+        "category": "Productivity"
+      },
+      "onboardingSkill": "./skills/check-setup/SKILL.md"
+    }
+  }
+}
