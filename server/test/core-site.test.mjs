@@ -1002,3 +1002,40 @@ test("unmarked wrappers require unique content and policy evidence", { skip: !pr
     assert.equal(ambiguous.candidates.length, 2);
   } finally { delete page.testHtml; delete aem.get(C).example; }
 });
+
+test("measured content ranks an allowed width plus padding removal, checks the ancestor, and refuses ambiguity", {skip:!process.env.AEM_CHROME_PATH},async()=>{
+  const folder=aem.get("/conf/tg/settings/wcm/policies/tg/components/container/policy_nested");
+  const saved=folder["cq:styleGroups"];
+  const make=(id,name)=>({"jcr:primaryType":"nt:unstructured","cq:styleId":id,"cq:styleLabel":name,"cq:styleClasses":name});
+  const group=(id,name)=>({"jcr:primaryType":"nt:unstructured","cq:styleGroupLabel":name,
+    "cq:styles":{"jcr:primaryType":"nt:unstructured",item:make(id,name)}});
+  folder["cq:styleGroups"]={"jcr:primaryType":"nt:unstructured",a:group("A","outer"),b:group("B","inset"),c:group("C","constrained")};
+  const row={"jcr:primaryType":"nt:unstructured","sling:resourceType":"tg/components/container","cq:styleIds":["B"],
+    caption:{"jcr:primaryType":"nt:unstructured","sling:resourceType":"tg/components/title","jcr:title":"Caption"}};
+  aem.get(C).sample_parent={"jcr:primaryType":"nt:unstructured","sling:resourceType":"tg/components/container","cq:styleIds":["A"],row};
+  const page=aem.get(PAGE);
+  const block='<div class="container inset"><div class="cmp-container"><h2>Caption</h2></div></div>';
+  page.testHtml='<style>body{margin:0}.inset>.cmp-container{padding:0 60px}.constrained{max-width:800px;margin:auto;padding:0 20px;box-sizing:border-box}@media(max-width:500px){.outer .constrained{padding:0}}</style><div class="container outer">'+block+'</div>';
+  const args={view:"styles",path:PAGE,section:"root/container/sample_parent/row",width:1000,
+    target:{contentWidth:760,otherWidths:[{width:400,expected:{contentWidth:360}}]}};
+  try {
+    await tool("aem_inventory",{page:PAGE,refresh:true});
+    const initial=posts();
+    const ranked=await tool("aem_read",args);
+    assert.equal(ranked.layout?.contentWidth,880,JSON.stringify(ranked));
+    const best=ranked.recommendation.closer[0];
+    assert.deepEqual(best.ids,["C"]);
+    assert.deepEqual(best.ancestor.ids,[]);
+    assert.deepEqual(best.measurements.map(m=>m.actual.contentWidth),[760,360]);
+    page.testHtml+=block;
+    const ambiguous=await tool("aem_read",args);
+    assert.equal(ambiguous.matches,2);
+    assert.ok(ambiguous.unverified && !ambiguous.recommendation);
+    assert.equal(posts(),initial);
+  }finally{
+    if(saved) folder["cq:styleGroups"]=saved; else delete folder["cq:styleGroups"];
+    delete aem.get(C).sample_parent;
+    delete page.testHtml;
+    await tool("aem_inventory",{page:PAGE,refresh:true});
+  }
+});

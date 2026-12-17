@@ -26,7 +26,9 @@ export class Previews {
     const previewId = randomUUID();
     this.entries.set(previewId, { expires: now + lifetime, action, page, apply });
     return { ...rest, applied: false, previewId, expiresAt: new Date(now + lifetime).toISOString(),
-      next: "Show this preview to the user. After approval call aem_apply once with previewId within ten minutes." };
+      next: page && (action==="add" || action==="change") && !page.startsWith("/content/experience-fragments/") ?
+        "Review warnings and scope. For an explicit build or edit on this named page, apply routine changes once with aem_apply without another prompt unless review was requested. Otherwise obtain approval." :
+        "Show this preview to the user. After approval call aem_apply once with previewId within ten minutes." };
   };
 
   take(id: string) {

@@ -1,4 +1,7 @@
-import { designChecks, recommend, resolveElement, targetStyle, typography } from "./quality.js";
+import { EvidenceBook, viewports as PAGE_WIDTHS } from "./evidence.js";
+import { intents, findCandidates } from "./assets.js";
+import { designChecks, targetStyle, typography } from "./quality.js";
+import { choices, resolveElement, measureChoices, compareAncestors } from "./discovery.js";
 import { Batch } from "./batch.js";
 import { extractLegacyPage } from "./legacy.js";
 import { mapPage } from "./migrate.js";
@@ -31,14 +34,13 @@ import { Fragments } from "./xf.js";
 type Args = Record<string, any>;
 type Result = { content: any[]; isError?: boolean };
 const MAX_CHARS = 90_000;
-const PAGE_WIDTHS = [1440, 768, 390, 320];
 
 /** What to do after a failure, so the model neither retries blindly nor works around a boundary. */
 const HINTS: [RegExp, string][] = [
   [/outside AEM_(?:ALLOWED|NODE)_ROOTS|No writable roots|is read-only in this server|is disabled \(AEM_/,
     "Stop. This is a permission the user controls, not an error to work around. Do not try another tool or path. Tell the user which path or permission is needed."],
   [/Missing, expired|Missing or stale|changed since (preview|validation)|different preview|Preview and approve/,
-    "Call aem_preview again, show the new preview, then aem_apply. Each preview works once and lasts ten minutes."],
+    "Call aem_preview again, review the new preview, then aem_apply within authorization. Each preview works once and lasts ten minutes."],
   [/HTTP 401|HTTP 403|expired session|redirected/, "Stop and ask the user to check the AEM account or refresh the login cookie. Retrying will not help."],
   [/Cannot reach AEM|did not answer GET/, "Stop and tell the user the author is unreachable. Run aem_info once to confirm."],
   [/did not answer (POST|PUT)/, "Do not repeat the write. Read the content with aem_read and the receipts with aem_read view receipts first."],
@@ -78,7 +80,7 @@ const AFTER: Record<string, string> = {
   remove: "Check the page still renders and works without it. aem_preview undo with the receipt id puts it back.",
   move: "Read the destination container to confirm the order, and check the page renders. aem_preview undo with the receipt id moves it back.",
 };
-const VERIFY = "Verify now with aem_check with expect and fresh aem_visual page captures without preview through the footer. Inspect text styles, responsive layout, content and actions. Report unresolved findings.";
+const VERIFY = "Verify now with aem_check expect and fresh aem_visual full-page captures. Compare parity, emphasis, layout and actions. Supply options.design targets from the reference. Use review.evidence for widths and receipts.";
 
 export const INSTRUCTIONS = [
   "AEM 6.5 authoring. Work in this order.",
@@ -86,7 +88,7 @@ export const INSTRUCTIONS = [
   "1. aem_info once. It says what you may write and lists the guides. Read the guide for the job (guides argument) before planning.",
   "2. Discover: aem_inventory for containers, allowed types, fields and style labels; aem_read for what is stored. Copy paths, names and labels from results. Never guess them.",
   "3. aem_preview previews a change and never writes. Fix every error and preview again until it returns a previewId.",
-  "4. Show the preview and wait for the user's approval. Then aem_apply with the previewId.",
+  "4. Review the preview. An explicit build or edit request on a named page authorizes routine add/change and refinements there. Shared fragments require separate approval. Apply with aem_apply without another prompt unless review was requested. Ask before other writes or destructive changes.",
   "5. Verify: aem_check with expect, then aem_visual at the agreed widths. Report what you could not verify.",
   "If a write is refused for scope or permission, stop and tell the user. Never look for another way in.",
   "If a write fails or its result is unclear, do not retry. Read aem_read view receipts and the page first.",
@@ -151,7 +153,7 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
   const small = z.number().int().min(1).max(100);
   const width = z.number().int().min(240).max(2560);
   const listOptions = z.strictObject({
-    mimePrefix: textOption, reference: captureId.optional(), learn: flag, references: z.array(pagePath).max(20).optional(),
+    mimePrefix: textOption, intents:intents.optional(), reference: captureId.optional(), learn: flag, references: z.array(pagePath).max(20).optional(),
     samples: z.array(z.strictObject({ page: pagePath, section: relativePath, selector: z.string().min(1), width })).max(40).optional(),
     componentLimit: small.optional(), componentOffset: z.number().int().nonnegative().optional(),
     widths: z.array(width).max(4).optional(), compact: flag
@@ -177,12 +179,13 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
         : "Read the guide for the job (guides argument), then discover with aem_inventory before planning. Use writableRoots for content and nodeRoots only for direct edits.";
       const index = all.includes("README.md") ? readFileSync(join(cfg.guidesDir, "README.md"), "utf8") : all.join(", ");
       return { target, next, rootWarnings: cfg.rootWarnings?.length ? cfg.rootWarnings : undefined, certificates, source: cfg.source?.url ?? "not configured", nodeRoots: cfg.nodeRoots,
+        uploadRoots: cfg.allowUploads ? cfg.allowedRoots.filter(r=>r==="/content/dam" || r.startsWith("/content/dam/") || r==="/content") : [],
         uploads: cfg.allowUploads, writableRoots: cfg.allowedRoots, publish: cfg.allowPublish, targetExport: cfg.allowTargetExport,
         browser: !!visual.executablePath(), taskDir: cfg.taskDir, guides: index };
     });
 
   tool("aem_find",
-    "Locate things. kind: pages (child pages of path), templates (under a /conf path), assets (DAM search for text below path), sections (search stored reference sections by text or look), site (survey the site at path using page as the example; options.learn:true stores its sections for 'sections').",
+    "Locate things. kind: pages (child pages of path), templates (under a /conf path), assets (DAM text or options.intents:[{intent,terms}]), sections (search stored reference sections by text or look), site (survey the site at path using page as the example; options.learn:true stores its sections for 'sections').",
     {
       kind: z.enum(["pages", "templates", "assets", "sections", "site"]),
       path: anyPage.describe("Where to look: parent page, /conf root, DAM folder or site root"),
@@ -193,7 +196,8 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
       const options = check(listOptions, input, "options");
       if (kind === "pages") return content.pages(path);
       if (kind === "templates") return content.templates(path);
-      if (kind === "assets") return content.assets(path, text, options.mimePrefix, limit);
+      if (kind === "assets") return options.intents ?
+        findCandidates(content,path,options.intents,options.mimePrefix,limit) : content.assets(path, text, options.mimePrefix, limit);
       const scope = { siteRoot: check(pagePath, path, "path"), page: page ?? path };
       if (kind === "sections") return sites.find({ ...scope, query: text ?? "", limit: Math.min(limit ?? 5, 20), reference: options.reference && check(captureId, options.reference, "options.reference") });
       if (options.learn) return sites.learn({ ...scope, references: check(z.array(pagePath).max(20), options.references ?? [], "options.references"), samples: options.samples ?? [] });
@@ -209,7 +213,7 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
       container: relativePath.optional().describe("Container below jcr:content, e.g. root/container"),
       types: z.array(z.string().min(1)).max(100).optional(), fields: z.array(z.string()).max(100).optional().describe("Only these dialog fields"),
       example: z.boolean().optional(), everywhere: z.boolean().optional(),
-      knownId: z.string().optional().describe("Return unchanged if this inventory ID still matches"),
+      knownId: z.string().optional().describe("Skip unchanged inventory"),
       refresh: z.boolean().optional().describe("Drop cached templates and policies first"),
       options: options.describe("Rare extras: {full:true} for one type's whole dialog, {exampleRoot, examples: 1-5}, {allFields:true} or {allStyles:true} for every allowed type"),
     },
@@ -228,7 +232,7 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
     });
 
   tool("aem_read",
-    "Read what is stored. Default: the authored components of the page at path (an outline when large; then pass section and fields for exact values). view: properties (page or Experience Fragment properties, variations and Target settings), styles (section policy; width measures CSS, selector scopes a child, target tries allowed styles), receipts (task outcomes), node (properties and children), snapshot (save section), batch (jobId). With resultId and offset: the next part of a truncated result.",
+    "Read what is stored. Default: the authored components of the page at path (an outline when large; then pass section and fields for exact values). view: properties (page or Experience Fragment properties, variations and Target settings), styles (section policy; width measures CSS, selector scopes a child, target ranks styles by contentWidth, fontWeight, word, otherWidths), receipts (task outcomes), node (properties and children), snapshot (save section), batch (jobId). With resultId and offset: the next part of a truncated result.",
     {
       path: anyPage.optional().describe("Page path"),
       section: relativePath.optional().describe("Component path below jcr:content, e.g. root/container/teaser"),
@@ -255,26 +259,60 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
         need("aem_read styles", { section }, "section");
         const { detail, node } = await sites.describe(path, section);
         if (!selector && !width && !target) return detail;
-        const goal = target && check(targetStyle, target, "target");
+        const primary = width ?? 1440;
+        const { otherWidths, word, ...expected } = target ?? {};
+        const goal = target && check(targetStyle, expected, "target");
+        const extra = check(z.array(z.strictObject({width:z.number().int().min(240).max(2560),expected:targetStyle}))
+          .max(3),otherWidths ?? [],"target.otherWidths");
+        const run = check(z.string().trim().min(1).max(160).optional(),word,"target.word");
+        if (goal?.contentWidth && !extra.length && primary>768)
+          extra.push({width:390,expected:{}},{width:320,expected:{}});
+        const trials = choices(detail);
+        const selected = trials.slice(0,goal ? 500 : 1);
+        const componentPath = path.replace(/\.html$/, "") + "/jcr:content/" + section;
         return visual.browser(path, async open => {
-          const tab = await open(width ?? 1440);
-          const match = await resolveElement(tab, path.replace(/\.html$/, "") + "/jcr:content/" + section, detail, selector, node.text || node["jcr:title"]);
-          if (!match.selector) return { ...detail, ...match, unverified: "No unique element. Inspect aem_check markup and supply a unique selector." };
-          const { metrics } = await visual.capture(tab, match.selector);
-          const textStyles = await typography(tab, match.selector);
-          const recommendation = goal && (match.wrapper ? await recommend(tab, match.wrapper, match.selector, detail, goal)
-            : { unavailable: "No verified wrapper. Inspect the CSS without trying policy alternatives." });
-          return { ...detail, ...match, metrics, textStyles, recommendation };
+          const views = [];
+          let result: Args = {};
+          let reference = node;
+          for (const view of [{width:primary,expected:goal ?? {}},...extra]) {
+            const tab = await open(view.width);
+            let match = await resolveElement(tab,componentPath,detail,selector,reference);
+            if (!match.selector && reference === node && !detail.htmlId) {
+              reference = await aem.getJson(componentPath,"infinity");
+              match = await resolveElement(tab,componentPath,detail,selector,reference);
+            }
+            if (!match.selector) return { ...detail, ...match, width:view.width,
+              unverified: "No unique element. Inspect candidates with aem_check and supply a unique selector." };
+            if (!views.length) {
+              const {metrics} = await visual.capture(tab,match.selector);
+              result = {...detail,...match,metrics,textStyles:await typography(tab,match.selector)};
+            }
+            const values = match.wrapper && selected.length ?
+              await measureChoices(tab,match.wrapper,match.selector,detail,selected,run) : [];
+            views.push({...view,values,tab,selector:match.selector,wrapper:match.wrapper});
+          }
+          const comparison = await compareAncestors(selected,views,detail,async()=>{
+            const parents=[];
+            const steps=section.split("/");
+            while (steps.length>1 && parents.length<3) {
+              steps.pop();
+              const ancestor=steps.join("/");
+              const result=await sites.describe(path,ancestor).catch(()=>null);
+              if (result?.detail.ids.length) parents.push({...result,section:ancestor,
+                path:path.replace(/\.html$/, "")+"/jcr:content/"+ancestor});
+            }
+            return parents;
+          },selected.length<trials.length);
+          return {...result,layout:views[0].values[0],recommendation:goal ? comparison : undefined};
         });
       }
       return readPage(aem, { path, section, fields: fields?.length ? fields : undefined, depth, full: full ?? false, raw: false });
     });
 
   // Store expectations, never successful results. Recheck after edits against the fresh page.
-  const requirements = new Map<string, z.infer<typeof markupChecks>>();
+  const evidence = new EvidenceBook();
   const remember = (page: string, checks: z.infer<typeof markupChecks>) => {
-    if (requirements.size >= 32 && !requirements.has(page)) requirements.delete(requirements.keys().next().value!);
-    requirements.set(page.replace(/\.html$/, ""), checks);
+    evidence.page(page).checks = checks;
   };
   tool("aem_check",
     "Fetch the page as AEM serves it and report component errors. Add expect to assert on it. Add selector to get that element's HTML, to find a unique selector or compare markup. Use after every aem_apply. Does not run JavaScript.",
@@ -285,9 +323,9 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
     },
     async ({ page, expect, selector, index }) => {
       const checks = expect && check(markupChecks, expect, "expect");
-      const result = await checkHtml(aem, page, checks, selector, index);
+      const result = await checkHtml(aem, page, checks, selector, index, !selector || !!checks);
       if (checks) remember(page, checks);
-      return prune(result);
+      return prune({...result, review:result.parity?.status==="needs revision" ? "needs revision" : undefined, saves:evidence.summary(page)});
     });
 
   tool("aem_migrate", "Map native AEM content, forms and referenced fragments from path, or extract an approved public URL. Read only. Use aem_preview to rebuild on the destination.",
@@ -320,7 +358,7 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
     page: pagePath, parent: relativePath, template: textOption, position: textOption, components: z.array(component).min(1)
   })).min(1).max(20);
   const writeOptions: Record<string,z.ZodType> = {
-    add: z.strictObject({ position: textOption, full: flag }), change: z.strictObject({ full: flag }),
+    add: z.strictObject({ position: textOption, full: flag, design:designChecks.optional() }), change: z.strictObject({ full: flag, design:designChecks.optional() }),
     move: z.strictObject({ before: textOption }), copy: z.strictObject({ siteRoot: pagePath.optional(), fields: options }),
     properties: z.strictObject({ targetFrom: pagePath.optional() }), undo: z.strictObject({ snapshotId: textOption }),
     publish: z.strictObject({ action: z.enum(["Activate", "Deactivate"]).optional() }),
@@ -351,7 +389,7 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
       from: z.string().optional().describe("copy: the page that holds the section"), section: z.string().optional(),
       receiptId: z.string().optional(),
       expect: z.array(z.record(z.string(), z.any())).optional().describe("add, change: assertions to check after applying, as in aem_check"),
-      options: options.describe("Rare extras: {position}, {before: sibling} for move, {targetFrom: fragment} for properties, {full:true} for compiled values, {fields} for copy, {action:'update'|'delete'} for export_target, {action:'Deactivate'} for publish"),
+      options: options.describe("Add/change: {design:[{width,selector,word?,expected}]}. Extras: {position}, {before: sibling} for move, {targetFrom: fragment} for properties, {full:true} for compiled values, {fields} for copy, {action:'update'|'delete'} for export_target, {action:'Deactivate'} for publish"),
     },
     async (a) => {
       const { action, task } = a;
@@ -361,6 +399,7 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
         case "add":
         case "change": {
           const expect = a.expect && check(markupChecks, a.expect, "expect");
+          if (options.design && a.page) evidence.coverage(a.page,undefined,options.design);
           let operation: import("./session.js").Operation;
           if (action === "add") {
             need("aem_preview add", a, "page", "parent", "components");
@@ -370,9 +409,12 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
             operation = { kind: "update" as const, page: a.page, changes: a.changes };
           }
           const result = await session.run(operation, { task, dryRun: true, expect, full: options.full }, fingerprints);
-          return offer(action, { ...result, review: { markupAssertions: expect?.length ?? 0, visual: "pending", behavior: "unverified" } }, async () => {
+          return offer(action, { ...result, review: { markupAssertions: expect?.length ?? 0, designTargets:options.design?.length ?? 0, visual: "pending", behavior: "unverified" } }, async () => {
             const saved = await session.apply(operation, task, expect, fingerprints);
-            if (expect && "verification" in saved && saved.verification) remember(a.page, expect);
+            if (outcome(saved)==="applied") {
+              if (expect) remember(a.page,expect);
+              if (options.design) evidence.page(a.page).design=options.design;
+            }
             return saved;
           }, a.page);
         }
@@ -460,31 +502,36 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
     });
 
   tool("aem_apply",
-    "Apply the preview the user approved. Works once, within ten minutes, and refuses if the content changed since the preview. If it fails or the result is unclear, do not call it again: read aem_read view receipts and the page first.",
+    "Apply a reviewed, authorized preview. Works once, within ten minutes, and refuses if the content changed since the preview. If it fails or the result is unclear, do not call it again: read aem_read view receipts and the page first.",
     { previewId: z.string() },
     async ({ previewId }) => {
       const entry = previews.take(previewId);
       refresh();
       const result: Args = await entry.apply() as Args;
       const status = outcome(result);
+      const saves=entry.page && status==="applied" ?
+        evidence.saved(entry.page,result.receipt ?? result.update?.receipt) : undefined;
       const { next, dryRun, fingerprint, ...rest } = prune(result);
       if (rest.accepted) return { ...rest, status, applied: false, next: AFTER[entry.action] };
       if (status !== "applied") return { ...rest, status, applied: false,
         next: "Inspect the page and receipts before planning again. Do not retry blindly." };
       let checked = rest.verification;
       if (!checked && entry.page && ["add", "change", "move", "remove", "copy", "properties"].includes(entry.action)) {
-        checked = await checkHtml(aem, entry.page).then(({ status, ok, errors }) => prune({ status, ok, errors })).catch(error => ({ ok: false, notChecked: String(error?.message ?? error) }));
+        checked = await checkHtml(aem, entry.page, undefined, undefined, 0, true).then(({ status, ok, errors, parity }) => prune({ status, ok, errors, parity })).catch(error => ({ ok: false, notChecked: String(error?.message ?? error) }));
       }
       const failed = checked?.ok === false || rest.verificationError || rest.improved === false;
-      return { ...rest, applied: true, status, check: checked,
-        ...(entry.page && checked ? { review: { status: failed ? "needs revision" : "incomplete",
-          markup: checked.assertions ? checked.ok ? "passed" : "failed" : "no assertions", visual: "pending", behavior: "unverified" } } : {}),
-        next: failed ? "Saved but verification failed. Inspect the receipt before retrying." : AFTER[entry.action] ?? VERIFY };
+      const parity=rest.parity ?? checked?.parity;
+      return { ...rest, applied: true, status, check: checked, saves,
+        ...(entry.page && checked ? { review: { status: failed || parity?.status==="needs revision" ? "needs revision" : "incomplete",
+          content:parity?.status ?? "unverified", markup: checked.assertions ? checked.ok ? "passed" : "failed" : "no assertions", visual: "pending", behavior: "unverified" } } : {}),
+        next: failed ? "Saved but verification failed. Inspect the receipt before retrying." :
+          (AFTER[entry.action] ?? VERIFY) + (parity?.status==="needs revision" ?
+            " Stored copy differs from served markup. Inspect parity.issues, inheritance and hidden states before any correction." : "") };
     });
 
   // ------------------------------------------------------------------ look
   tool("aem_visual",
-    "Screenshots in isolated Chrome. render (default): full page with quality checks or selector crop. Preview edits are temporary. compare: pixel-compare two capture IDs of equal size. import: register a design PNG (absolute path) as a reference capture. tune: try a component's policy styles against a reference capture and propose the closest (returns a previewId for aem_apply).",
+    "Isolated Chrome. render: review page or crop a selector. Preview edits are temporary. compare: equal-size captures. import: PNG by absolute path. tune: propose allowed styles against reference, then review before aem_apply.",
     {
       action: z.enum(["render", "compare", "import", "tune"]).default("render"),
       purchaseScenario: purchaseScenario.optional(),
@@ -496,7 +543,7 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
       path: z.string().optional().describe("import: absolute path of the PNG"),
       section: z.string().optional().describe("tune: component path below jcr:content"),
       task: z.string().default("default"),
-      options: options.describe("Render: {detail, images, design:[{width,selector,expected}]}. Tune: {otherViews, compareSelector, candidates, siteRoot}"),
+      options: options.describe("Render: {detail, images, design:[{width,selector,word?,expected}]}. Tune: {otherViews, compareSelector, candidates, siteRoot}"),
     },
     async ({ action, page, selector, widths, preview, baseline, reference, actual, path, section, task, purchaseScenario, options: input = {} }) => {
       const options = check<Args>(action === "tune" ? correction.pick({ otherViews: true, compareSelector: true, candidates: true, siteRoot: true }).strict() :
@@ -518,26 +565,38 @@ export function registerTools(server: McpServer, cfg: Config, certificates: stri
       }
       need("aem_visual", { page }, "page");
       const full = !selector || ["body", "html"].includes(selector.trim());
-      const views = widths ?? (full && !purchaseScenario ? PAGE_WIDTHS : [1440, 390]);
+      const live = full && !preview && !purchaseScenario;
+      const review = live ? evidence.coverage(page,widths,options.design) : undefined;
+      const views = review?.widths ?? widths ?? (full && !purchaseScenario ? PAGE_WIDTHS : [1440, 390]);
       const { reports, images } = await visual.render(page, selector || "body", views,
         { purchaseScenario, preview: preview && check(previewChanges, preview, "preview"), baseline, detail: options.detail,
-          design: options.design, images: options.images !== false });
-      if (full && !preview && !purchaseScenario) {
-        const checks = requirements.get(page.replace(/\.html$/, ""));
-        const markup = await checkHtml(aem, page, checks).then(({ ok, assertions, errors }) =>
-          ({ ok, assertions, errors })).catch(e => ({ ok: false, assertions: 0, errors: [String(e)] }));
-        const missing = PAGE_WIDTHS.filter(w => !views.includes(w));
-        const findings = (reports as Args[]).some(r => r.review.status === "needs revision");
-        const overall = findings || !markup.ok ? "needs revision" : !markup.assertions || missing.length ||
-          options.images === false || (reports as Args[]).some(r => r.review.truncated) ? "incomplete" : "inspect images";
-        for (const row of reports as Args[]) {
-          row.review.overall = overall;
-          row.review.markup = markup;
-          row.review.uncapturedDefaultWidths = missing;
-          if (!markup.ok) row.review.status = "needs revision";
-          else if (row.review.status === "inspect images" && (!markup.assertions || missing.length || options.images === false))
-            row.review.status = "incomplete";
+          design: review?.design ?? options.design, images: options.images !== false });
+      if (review) {
+        const record=evidence.page(page);
+        const markup = await checkHtml(aem,page,record.checks,undefined,0,true)
+          .then(({ok,assertions,errors,parity})=>({ok,assertions,errors,parity}))
+          .catch(e=>({ok:false,assertions:0,errors:[String(e)],parity:undefined}));
+        const missing=PAGE_WIDTHS.filter(w=>!views.includes(w));
+        const rows=reports as Args[];
+        const stale=record.revision!==review.revision;
+        const findings=rows.some(r=>r.review.status==="needs revision");
+        const failed=!markup.ok || markup.parity?.status==="needs revision";
+        const incomplete=stale || !markup.assertions || missing.length || !review.design?.length ||
+          markup.parity?.status!=="matched" || options.images===false || rows.some(r=>r.review.truncated);
+        const overall=findings || failed ? "needs revision" : incomplete ? "incomplete" : "inspect images";
+        if (!stale && options.design) record.design=options.design;
+        for (const row of rows) {
+          row.review.overall=overall;
+          row.review.markup=markup;
+          row.review.uncapturedDefaultWidths=missing;
+          if (failed) row.review.status="needs revision";
+          else if (row.review.status==="inspect images" && incomplete) row.review.status="incomplete";
         }
+        rows[0].review.evidence={...evidence.summary(page),widthsCaptured:views,stale,
+          imagesReturned:options.images!==false,designTargets:review.design?.length ?? 0,
+          next:stale ? "Page changed during capture. Repeat verification." : !review.design?.length ?
+            "Design fidelity unverified. Supply measured options.design targets and inspect each image." :
+            "Report only captured widths, verified receipts and actual remaining differences. Behavior is unverified."};
       }
       return { content: [{ type: "text", text: JSON.stringify(reports) }, ...images] };
     });

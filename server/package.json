@@ -1,6 +1,6 @@
 {
   "name": "tg-aem",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "AEM 6.5 page and Experience Fragment authoring for Claude Code.",
   "main": "dist/index.js",
   "type": "module",

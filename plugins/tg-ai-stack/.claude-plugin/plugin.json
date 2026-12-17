@@ -1,7 +1,7 @@
 {
   "name": "tg-ai-stack",
   "displayName": "TG-AI-Stack",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Build, migrate and verify AEM 6.5 pages and Experience Fragments with Chrome DevTools, Adobe Target and Customer Journey Analytics.",
   "author": {
     "name": "TGAEM team"

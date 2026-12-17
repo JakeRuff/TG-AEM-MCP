@@ -137,7 +137,7 @@ test("aem_preview never writes, aem_apply writes once and checks the page", asyn
   assert.equal(posts().length, mark);
   assert.equal(aem.get(MAIN + "/lean_title"), undefined);
   assert.ok(preview.previewId && preview.applied === false && preview.errors === undefined);
-  assert.match(preview.next, /Show this preview to the user/);
+  assert.match(preview.next, /explicit build or edit/);
 
   const boundary = aem.log.length;
   const applied = await call("aem_apply", { previewId: preview.previewId });
@@ -355,7 +355,8 @@ test("aem_check reports errors, asserts and returns markup", async () => {
 
 test("aem_visual renders, mocks up without saving and compares", { skip: !process.env.AEM_CHROME_PATH }, async () => {
   const render = await client.callTool({ name: "aem_visual", arguments: { page: PAGE, selector: "body", widths: [390] } });
-  assert.equal(render.content.filter(c => c.type === "image").length, 1);
+  const captured=JSON.parse(render.content[0].text);
+  assert.equal(render.content.filter(c => c.type === "image").length, captured.length);
   const [report] = JSON.parse(render.content[0].text);
   assert.ok(report.captureId && report.width === 390);
   const mark = posts().length;
@@ -599,4 +600,49 @@ test("tall page tiles and explicit crops retain distinct coverage", { skip: !pro
     assert.equal(crop.coverage.height, 70);
     assert.equal(crop.review, undefined);
   } finally { delete page.testHtml; }
+});
+
+test("word-level comparisons catch nested font changes, split words and narrow text", {skip:!process.env.AEM_CHROME_PATH}, async()=>{
+  const page=aem.get(PAGE);
+  page.testHtml='<style>h1{font-weight:700}span{font-weight:400}p{width:64px;overflow-wrap:anywhere}</style>'+
+    '<h1>First <span>Second</span></h1><p>'+("information ".repeat(12))+"</p>";
+  try {
+    const r=await call("aem_visual",{page:PAGE,widths:[1440],options:{images:false,
+      design:[{width:1440,selector:"h1",word:"Second",expected:{fontWeight:700}}]}},readOnly);
+    assert.deepEqual(r.map(x=>x.width),[1440,768,390,320]);
+    assert.equal(r[0].review.design[0].differences[0].actual,400);
+    assert.ok(r[0].review.emphasis.length);
+    assert.deepEqual(r[0].review.evidence.widthsCaptured,[1440,768,390,320]);
+    assert.match(r[3].review.issues.join(),/Narrow text column/);
+    assert.match(r[3].review.issues.join(),/Word split/);
+    assert.equal(r[0].review.evidence.verifiedSaves,0);
+  } finally {delete page.testHtml;}
+});
+
+test("a saved design keeps its targets and receipts when a later call requests desktop only", {skip:!process.env.AEM_CHROME_PATH}, async()=>{
+  const fresh=await connect({AEM_ALLOWED_ROOTS:"/content/wknd"});
+  const page=aem.get(PAGE);
+  const title=MAIN+"/qa_heading";
+  try {
+    page.testHtml='<h1 class="cmp-title"><span class="cmp-title__text">Unexpected</span></h1>';
+    const preview=await call("aem_preview",{action:"add",page:PAGE,task:"check",parent:"root/container/container",
+      components:[{type:"title",name:"qa_heading",title:"Intended"}],expect:[{selector:"h1"}],
+      options:{design:[{width:1440,selector:"h1",expected:{fontSize:60}}]}},fresh);
+    assert.equal(preview.review.designTargets,1);
+    const result=await call("aem_apply",{previewId:preview.previewId},fresh);
+    assert.equal(result.applied,true);
+    assert.equal(result.review.status,"needs revision");
+    assert.ok(result.parity.issues.some(x=>x.includes("qa_heading")));
+    assert.equal(result.saves.verifiedSaves,1);
+    const r=await call("aem_visual",{page:PAGE,widths:[1440],options:{images:false}},fresh);
+    assert.deepEqual(r.map(x=>x.width),[1440,768,390,320]);
+    assert.equal(r[0].review.design[0].differences[0].property,"fontSize");
+    assert.deepEqual(r[0].review.evidence.receiptIds,[result.receipt.id]);
+    assert.equal(r[0].review.markup.parity.status,"needs revision");
+    assert.ok(aem.get(title));
+  }finally{
+    delete page.testHtml;
+    delete aem.get(MAIN).qa_heading;
+    await fresh.close();
+  }
 });

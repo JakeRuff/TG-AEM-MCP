@@ -220,10 +220,21 @@ export class Visual {
         const tokens = await tab.evaluate(async () => {
           await document.fonts.ready;
           const counts: Record<string, Map<string, number>> = {};
+          const layouts = new Map<string,object>();
           for (const node of Array.from(document.querySelectorAll("body, body *")).slice(0, 2000)) {
             if (!node.getClientRects().length) continue;
             const css = getComputedStyle(node);
             if (css.visibility === "hidden") continue;
+            if (node.matches(".container > .cmp-container") && layouts.size < 24) {
+              const outer = node.parentElement!;
+              const b = node.getBoundingClientRect();
+              const contentWidth = Math.round(b.width-parseFloat(css.paddingLeft)-parseFloat(css.paddingRight)
+                -parseFloat(css.borderLeftWidth)-parseFloat(css.borderRightWidth));
+              const insetLeft = Math.round(b.left+parseFloat(css.paddingLeft)+parseFloat(css.borderLeftWidth));
+              const classes = Array.from(outer.classList).join(" ");
+              const measurement = {classes,contentWidth,insetLeft,insetRight:innerWidth-insetLeft-contentWidth};
+              layouts.set(JSON.stringify(measurement),measurement);
+            }
             const text = Array.from(node.childNodes).some(n => n.nodeType === 3 && n.textContent?.trim());
             const values = {
               typography: text ? [css.fontFamily + " " + css.fontWeight + " " + css.fontSize + "/" + css.lineHeight] : [],
@@ -251,8 +262,8 @@ export class Visual {
             if (media.size >= 40) break;
           }
           counts.mediaQueries = new Map([...media].map(query => [query, Number(matchMedia(query).matches)]));
-          return Object.fromEntries(Object.entries(counts).map(([key, group]) =>
-            [key, [...group].sort((a,b) => b[1] - a[1]).slice(0, 8).map(([value]) => value)]));
+          return { containers: [...layouts.values()], ...Object.fromEntries(Object.entries(counts).map(([key, group]) =>
+            [key, [...group].sort((a,b) => b[1] - a[1]).slice(0, 8).map(([value]) => value)])) };
         });
         profiles.push({ width, ...tokens, textStyles: await typography(tab, "body", 20) });
         await tab.close();

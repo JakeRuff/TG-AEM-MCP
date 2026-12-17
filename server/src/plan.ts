@@ -8,6 +8,12 @@ import { nodeName } from "./jcr.js";
 
 // Only trusted clone conversion can supply repository layout metadata.
 export const responsiveGrid = Symbol("responsiveGrid");
+// Only mapped dialog checkboxes can be inferred. Never set a property an author cannot edit.
+export const inheritanceFields = [
+  ["jcr:title","titleFromPage"], ["jcr:description","descriptionFromPage"],
+  ["jcr:title","titleValueFromDAM"], ["fileReference","imageFromPageImage"],
+  ["alt","altValueFromDAM"], ["alt","altValueFromPageImage"]
+] as const;
 export interface PlanComponent {
   [responsiveGrid]?: Record<string, unknown>;
   type: string;
@@ -382,16 +388,18 @@ export class PlanCompiler {
     // what every save of this dialog writes
     for (const f of fields) if (f.hiddenValue !== undefined && getDeep(tree, f.property) === undefined) setDeep(tree, f.property, f.hiddenValue);
 
+    for (const [source,flag] of inheritanceFields) {
+      const schema = byProp.get(flag);
+      if (!schema?.checkbox || !tree[source] || acknowledged.has(flag)) continue;
+      if (tree[flag] === undefined) tree[flag] = convertField(schema,flag,false,sink,label);
+      else if (String(tree[flag]) === schema.checkbox.value)
+        warnings.push(label + ": " + flag + " may override explicit " + source + ".");
+    }
+
     // image: make authored values take effect, and require alt or decorative
     const imageLike = (await this.registry.extendsCore(rt, "image")) || (byProp.has("isDecorative") && byProp.has("alt"));
-    const off = (prop: string) => convertField(byProp.get(prop), prop, false, newSink(), label);
     if (imageLike) {
       const decorative = String(tree.isDecorative) === "true";
-      if (tree.fileReference !== undefined && byProp.has("imageFromPageImage") && tree.imageFromPageImage === undefined) tree.imageFromPageImage = off("imageFromPageImage");
-      if (tree.alt !== undefined) {
-        for (const p of ["altValueFromDAM", "altValueFromPageImage"]) if (byProp.has(p) && tree[p] === undefined) tree[p] = off(p);
-      }
-      if (tree["jcr:title"] !== undefined && byProp.has("titleValueFromDAM") && tree.titleValueFromDAM === undefined) tree.titleValueFromDAM = off("titleValueFromDAM");
       const inherits = String(tree.altValueFromDAM) === "true" || String(tree.altValueFromPageImage) === "true";
       if (tree.fileReference !== undefined && tree.alt === undefined && !decorative && !inherits) errors.push(`${label}: image needs "alt" text, isDecorative: true, or an explicit altValueFromDAM: true.`);
     }
