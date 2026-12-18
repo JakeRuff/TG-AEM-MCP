@@ -87,27 +87,9 @@ test("the installed plugin runs on its own, read-only until paths are allowed", 
   await client.close();
 });
 
-test("one Claude install includes local Chrome and independent Adobe services", async t => {
-  const root = mkdtempSync(join(tmpdir(), "tg-chrome-"));
-  const plugin = join(root, "plugin");
-  cpSync(new URL("../../plugins/tg-ai-stack/", import.meta.url), plugin, { recursive: true });
-  const client = new Client({ name: "installed", version: "1" });
-  t.after(async () => { await client.close(); rmSync(root, { recursive: true, force: true }); });
-  const { mcpServers } = JSON.parse(readFileSync(join(plugin, ".mcp.json"), "utf8"));
-  assert.deepEqual(Object.keys(mcpServers).sort(), ["TG-AEM", "adobe-cja", "adobe-target", "chrome-devtools"]);
-  assert.equal(mcpServers["adobe-target"].url, "https://targetmcp.adobe.io/mcp");
-  assert.equal(mcpServers["adobe-cja"].url, "https://cja-mcp.adobe.io/mcp");
-  const { command, args, env } = mcpServers["chrome-devtools"];
-  assert.ok(args.includes("--isolated") && args.includes("--headless"));
-  await client.connect(new StdioClientTransport({ command, cwd: root, stderr: "pipe",
-    args: args.map(arg => arg.replace("${CLAUDE_PLUGIN_ROOT}", plugin)),
-    env: { ...env, PATH: process.env.PATH, CLAUDE_PLUGIN_DATA: join(root, "data"), AEM_CHROME_PATH: process.env.AEM_CHROME_PATH || "" } }));
-  assert.ok((await client.listTools()).tools.some(t => t.name === "list_pages"));
-  if (process.env.AEM_CHROME_PATH) {
-    const pages = await client.callTool({ name: "list_pages", arguments: {} });
-    assert.ok(!pages.isError, pages.content[0].text);
-    assert.match(pages.content[0].text, /about:blank/);
-  }
+test("the Claude install starts only TG-AEM and bundles no Chrome or Adobe servers", () => {
+  const { mcpServers } = JSON.parse(readFileSync(new URL("../../plugins/tg-ai-stack/.mcp.json", import.meta.url), "utf8"));
+  assert.deepEqual(Object.keys(mcpServers), ["TG-AEM"]);
 });
 
 test("Codex uses the same TG-AEM bundle without inheriting write permissions", async t => {

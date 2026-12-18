@@ -20,31 +20,6 @@
         "AEM_SOURCE_PASSWORD": "${user_config.source_password}",
         "AEM_ALLOW_TARGET_EXPORT": "${user_config.allow_target_export}"
       }
-    },
-    "chrome-devtools": {
-      "type": "stdio",
-      "command": "node",
-      "args": [
-        "${CLAUDE_PLUGIN_ROOT}/server/chrome.mjs",
-        "--isolated",
-        "--headless",
-        "--no-usage-statistics",
-        "--no-performance-crux",
-        "--redact-network-headers"
-      ],
-      "env": {
-        "CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS": "1"
-      }
-    },
-    "adobe-target": {
-      "type": "http",
-      "url": "https://targetmcp.adobe.io/mcp",
-      "alwaysLoad": false
-    },
-    "adobe-cja": {
-      "type": "http",
-      "url": "https://cja-mcp.adobe.io/mcp",
-      "alwaysLoad": false
     }
   }
 }
