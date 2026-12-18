@@ -13,7 +13,15 @@ Run this command in Claude Code.
 ```
 
 1. Use `/plugin configure tg-ai-stack@tgaem-plugins` to enter the AEM author URL and your own account or login-token cookie. Use HTTPS for remote authors. Enter secrets only in the private settings. Leave both writable path lists empty to start.
-2. Use `/mcp` to authenticate the Adobe services you need with your organization. Existing managed Figma users keep `figma-gateway`. The plugin adds no second Figma connection.
+2. Add the companion MCPs once at user scope, then use `/mcp` to authenticate the Adobe services you need with your organization. The plugin no longer bundles them, so each is defined once and signed in once.
+
+```text
+claude mcp add -s user --transport http adobe-target https://targetmcp.adobe.io/mcp
+claude mcp add -s user --transport http adobe-cja https://cja-mcp.adobe.io/mcp
+claude mcp add -s user chrome-devtools -- npx -y chrome-devtools-mcp@1.16.0 --autoConnect
+```
+
+   Existing managed Figma users keep `figma-gateway`. The plugin adds no second Figma connection.
 3. Start a fresh session and run `/tg-ai-stack:check-setup`. Try “Inspect this page and tell me which components and styles its main container allows.”
 
 For an unpublished checkout, run `claude plugin install tg-ai-stack --marketplace "$PWD"` at the repository root. The marketplace name stays `tgaem-plugins` for existing clients. See [Claude installation](https://code.claude.com/docs/en/plugins/install).
@@ -23,12 +31,12 @@ For an unpublished checkout, run `claude plugin install tg-ai-stack --marketplac
 | Service | Supplied by this install | Access |
 | --- | --- | --- |
 | TG-AEM | Bundled server, nine tools, AEM guides and synthetic purchase fixtures | Your AEM account and the scopes below |
-| Chrome DevTools | Bundled, pinned MCP running headlessly in an isolated profile | Local Chrome. Set `AEM_CHROME_PATH` for a custom executable |
-| [Adobe Target](https://experienceleague.adobe.com/en/docs/target/using/mcp/target-mcp-get-started) | Adobe-hosted MCP registration | Adobe sign-in and Target workspace permissions |
-| [Customer Journey Analytics](https://developer.adobe.com/analytics-mcp/docs/guides/) | Adobe-hosted MCP registration | Adobe sign-in and CJA MCP/data view access |
+| Chrome DevTools | Not bundled. Add `chrome-devtools-mcp` at user scope (see Install) | Attaches to your running Chrome with `--autoConnect` |
+| [Adobe Target](https://experienceleague.adobe.com/en/docs/target/using/mcp/target-mcp-get-started) | Not bundled. Add at user scope (see Install) | Adobe sign-in and Target workspace permissions |
+| [Customer Journey Analytics](https://developer.adobe.com/analytics-mcp/docs/guides/) | Not bundled. Add at user scope (see Install) | Adobe sign-in and CJA MCP/data view access |
 | Figma | Existing managed connector | Company setup via `/setup-figma-mcp` if missing |
 
-TG-AEM uses a separate, authenticated browser for author screenshots. Chrome DevTools starts with a clean session. The Adobe services use their own permissions. Restrict access in Adobe as needed. AEM write settings govern TG-AEM only.
+TG-AEM uses a separate, authenticated browser for author screenshots (local Chrome; set `AEM_CHROME_PATH` for a custom executable). The Adobe services use their own permissions. Restrict access in Adobe as needed. AEM write settings govern TG-AEM only.
 
 ## Working safely
 
